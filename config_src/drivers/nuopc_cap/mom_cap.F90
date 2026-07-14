@@ -153,8 +153,13 @@ character(len=32)    :: runtype  !< run type
 logical              :: profile_memory = .true.
 logical              :: grid_attach_area = .false.
 logical              :: use_coldstart = .true.
+logical              :: apply_startup_lag = .true.
 logical              :: use_mommesh = .true.
 logical              :: set_missing_stks_to_zero = .false.
+logical              :: zero_missing_imports = .false.
+logical              :: dynamic_cavity_geometry = .false.
+logical              :: dynamic_cavity_allow_drying = .false.
+real                 :: dynamic_cavity_min_depth_m = 1.0
 logical              :: restart_eor = .false.
 character(len=128)   :: scalar_field_name = ''
 integer              :: scalar_field_count = 0
@@ -382,6 +387,14 @@ subroutine InitializeP0(gcomp, importState, exportState, clock, rc)
   write(logmsg,*) use_coldstart
   call ESMF_LogWrite('MOM_cap:use_coldstart = '//trim(logmsg), ESMF_LOGMSG_INFO)
 
+  apply_startup_lag = .true.
+  call NUOPC_CompAttributeGet(gcomp, name="apply_startup_lag", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  if (isPresent .and. isSet) apply_startup_lag=(trim(value)=="true")
+  write(logmsg,*) apply_startup_lag
+  call ESMF_LogWrite('MOM_cap:apply_startup_lag = '//trim(logmsg), ESMF_LOGMSG_INFO)
+
   set_missing_stks_to_zero = .false.
   call NUOPC_CompAttributeGet(gcomp, name="set_missing_stks_to_zero", value=value, &
        isPresent=isPresent, isSet=isSet, rc=rc)
@@ -389,6 +402,46 @@ subroutine InitializeP0(gcomp, importState, exportState, clock, rc)
   if (isPresent .and. isSet) set_missing_stks_to_zero=(trim(value)=="true")
   write(logmsg,*) set_missing_stks_to_zero
   call ESMF_LogWrite('MOM_cap:set_missing_stks_to_zero = '//trim(logmsg), ESMF_LOGMSG_INFO)
+
+  zero_missing_imports = .false.
+  call NUOPC_CompAttributeGet(gcomp, name="zero_missing_imports", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  if (isPresent .and. isSet) zero_missing_imports=(trim(value)=="true")
+  write(logmsg,*) zero_missing_imports
+  call ESMF_LogWrite('MOM_cap:zero_missing_imports = '//trim(logmsg), ESMF_LOGMSG_INFO)
+
+  dynamic_cavity_geometry = .false.
+  call NUOPC_CompAttributeGet(gcomp, name="dynamic_cavity_geometry", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  if (isPresent .and. isSet) dynamic_cavity_geometry=(trim(value)=="true")
+  write(logmsg,*) dynamic_cavity_geometry
+  call ESMF_LogWrite('MOM_cap:dynamic_cavity_geometry = '//trim(logmsg), ESMF_LOGMSG_INFO)
+
+  dynamic_cavity_allow_drying = .false.
+  call NUOPC_CompAttributeGet(gcomp, name="dynamic_cavity_allow_drying", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  if (isPresent .and. isSet) dynamic_cavity_allow_drying=(trim(value)=="true")
+  write(logmsg,*) dynamic_cavity_allow_drying
+  call ESMF_LogWrite('MOM_cap:dynamic_cavity_allow_drying = '//trim(logmsg), ESMF_LOGMSG_INFO)
+
+  dynamic_cavity_min_depth_m = 1.0
+  call NUOPC_CompAttributeGet(gcomp, name="dynamic_cavity_min_depth_m", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  if (isPresent .and. isSet) then
+    read(value, *, iostat=iostat) dynamic_cavity_min_depth_m
+    if (iostat /= 0) then
+      call ESMF_LogSetError(ESMF_RC_ARG_BAD, &
+           msg=subname//": dynamic_cavity_min_depth_m not a real: "//trim(value), &
+           line=__LINE__, file=__FILE__, rcToReturn=rc)
+      return
+    endif
+  endif
+  write(logmsg,*) dynamic_cavity_min_depth_m
+  call ESMF_LogWrite('MOM_cap:dynamic_cavity_min_depth_m = '//trim(logmsg), ESMF_LOGMSG_INFO)
 
   use_mommesh = .true.
   call NUOPC_CompAttributeGet(gcomp, name="use_mommesh", value=value, &
@@ -912,6 +965,11 @@ subroutine InitializeAdvertise(gcomp, importState, exportState, clock, rc)
     call fld_list_add(fldsToOcn_num, fldsToOcn, "Forr_rofl_glc"  , "will provide") !-> liquid glc runoff
     call fld_list_add(fldsToOcn_num, fldsToOcn, "Forr_rofi_glc"  , "will provide") !-> frozen glc runoff
   endif
+  call fld_list_add(fldsToOcn_num, fldsToOcn, "IceSheetThickness"        , "will provide") !-> glc geometry
+  call fld_list_add(fldsToOcn_num, fldsToOcn, "IceSheetBaseElevation"    , "will provide") !-> glc geometry
+  call fld_list_add(fldsToOcn_num, fldsToOcn, "IceSheetFloatingFraction" , "will provide") !-> glc geometry
+  call fld_list_add(fldsToOcn_num, fldsToOcn, "IceSheetBedElevation"     , "will provide") !-> glc geometry diagnostic
+  call fld_list_add(fldsToOcn_num, fldsToOcn, "IceSheetGroundedFraction" , "will provide") !-> glc geometry diagnostic
   call fld_list_add(fldsToOcn_num, fldsToOcn, "Si_ifrac"       , "will provide") !-> ice fraction
   call fld_list_add(fldsToOcn_num, fldsToOcn, "So_duu10n"      , "will provide") !-> wind^2 at 10m
   call fld_list_add(fldsToOcn_num, fldsToOcn, "Fioi_meltw"     , "will provide")
@@ -985,6 +1043,11 @@ subroutine InitializeAdvertise(gcomp, importState, exportState, clock, rc)
   call fld_list_add(fldsFrOcn_num, fldsFrOcn, "So_dhdx"    , "will provide")
   call fld_list_add(fldsFrOcn_num, fldsFrOcn, "So_dhdy"    , "will provide")
   call fld_list_add(fldsFrOcn_num, fldsFrOcn, "Fioo_q"     , "will provide")
+  call fld_list_add(fldsFrOcn_num, fldsFrOcn, "IceSheetBasalMeltRate", "will provide")
+  call fld_list_add(fldsFrOcn_num, fldsFrOcn, "IceSheetBasalMassFlux", "will provide")
+  call fld_list_add(fldsFrOcn_num, fldsFrOcn, "IceSheetBasalHeatFlux", "will provide")
+  call fld_list_add(fldsFrOcn_num, fldsFrOcn, "IceSheetBasalSaltFlux", "will provide")
+  call fld_list_add(fldsFrOcn_num, fldsFrOcn, "IceSheetInterfaceTemperature", "will provide")
   call fld_list_add(fldsFrOcn_num, fldsFrOcn, "So_bldepth" , "will provide")
   if (cesm_coupled .and. use_MARBL) then
     call fld_list_add(fldsFrOcn_num, fldsFrOcn, "Faoo_fco2_ocn", "will provide")
@@ -1876,7 +1939,7 @@ subroutine ModelAdvance(gcomp, rc)
   ! Apply ocean lag for startup runs:
   !---------------
 
-  if (cesm_coupled .or. (.not.use_coldstart)) then
+  if (apply_startup_lag .and. (cesm_coupled .or. (.not.use_coldstart))) then
     if (trim(runtype) == "initial") then
 
       ! Do not call MOM6 timestepping routine if the first cpl tstep of a startup run
@@ -1949,8 +2012,9 @@ subroutine ModelAdvance(gcomp, rc)
 #ifdef _USE_GENERIC_TRACER
     atm_fields => ocean_internalstate%ptr%coupler_2d_bc_type_ptr
 
-    call mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,  &
-                    set_missing_stks_to_zero, atm_fields=atm_fields, rc=rc)
+    call mom_import(ocean_public, ocean_state, ocean_grid, importState, ice_ocean_boundary,  &
+                    set_missing_stks_to_zero, zero_missing_imports, dynamic_cavity_geometry, &
+                    dynamic_cavity_allow_drying, dynamic_cavity_min_depth_m, atm_fields=atm_fields, rc=rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
     ! Potentially override atm_fields from data_table.
@@ -1977,8 +2041,9 @@ subroutine ModelAdvance(gcomp, rc)
     call coupler_type_send_data(atm_fields, Time_import)
     call coupler_type_send_data(ice_ocean_boundary%fluxes, Time_import)
 #else
-    call mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,  &
-                    set_missing_stks_to_zero, rc=rc)
+    call mom_import(ocean_public, ocean_state, ocean_grid, importState, ice_ocean_boundary,  &
+                    set_missing_stks_to_zero, zero_missing_imports, dynamic_cavity_geometry, &
+                    dynamic_cavity_allow_drying, dynamic_cavity_min_depth_m, rc=rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
 #endif
 
@@ -2044,6 +2109,9 @@ subroutine ModelAdvance(gcomp, rc)
 #endif
 
     if (write_restart .or. write_restart_eor) then
+      call NUOPC_CompAttributeGet(gcomp, name="additional_restart_dir", value=additional_restart_dir, rc=rc)
+      if (ChkErr(rc,__LINE__,u_FILE_u)) return
+
       ! determine restart filename
       call ESMF_ClockGetNextTime(clock, MyTime, rc=rc)
       if (ChkErr(rc,__LINE__,u_FILE_u)) return
@@ -2069,7 +2137,8 @@ subroutine ModelAdvance(gcomp, rc)
              trim(casename), timestamp
         call ESMF_LogWrite("MOM_cap: Writing restart :  "//trim(restartname), ESMF_LOGMSG_INFO)
         ! write restart file(s)
-        call ocean_model_restart(ocean_state, restartname=restartname, num_rest_files=num_rest_files)
+        call ocean_model_restart(ocean_state, restartname=restartname, num_rest_files=num_rest_files, &
+                                 additional_restart_directory=additional_restart_dir)
         if (localPet == 0) then
            ! Write name of restart file in the rpointer file - this is currently hard-coded for the ocean
           open(newunit=writeunit, file=rpointer_filename, form='formatted', status='unknown', iostat=iostat)
@@ -2106,15 +2175,13 @@ subroutine ModelAdvance(gcomp, rc)
 
         ! write restart file(s)
         call ocean_model_restart(ocean_state, restartname=restartname, &
-                                stoch_restartname=stoch_restartname)
+                                stoch_restartname=stoch_restartname, &
+                                additional_restart_directory=additional_restart_dir)
 
       endif
 
 #ifdef _USE_GENERIC_TRACER
       ! Write fields for extra tracer fluxes to their internally defined ocean restart file
-      call NUOPC_CompAttributeGet(gcomp, name="additional_restart_dir", value=additional_restart_dir, rc=rc)
-      if (ChkErr(rc,__LINE__,u_FILE_u)) return
-
       call gas_fields_restart(ocean_public%fields, ocean_public%domain, additional_restart_dir)
 #endif
 

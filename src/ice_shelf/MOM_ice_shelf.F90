@@ -8,7 +8,7 @@ use MOM_array_transform,      only : rotate_array
 use MOM_constants, only : hlf
 use MOM_cpu_clock, only : cpu_clock_id, cpu_clock_begin, cpu_clock_end
 use MOM_cpu_clock, only : CLOCK_COMPONENT, CLOCK_ROUTINE
-use MOM_coms,                 only : num_PEs, reproducing_sum
+use MOM_coms,                 only : num_PEs, reproducing_sum, sum_across_PEs, max_across_PEs
 use MOM_data_override,       only : data_override
 use MOM_diag_mediator, only    : MOM_diag_ctrl=>diag_ctrl
 use MOM_IS_diag_mediator, only : post_data=>post_IS_data, post_scalar_data=>post_IS_data_0d
@@ -65,6 +65,8 @@ use MOM_spatial_means, only : global_area_integral
 use MOM_checksums, only : hchksum, qchksum, chksum, uchksum, vchksum, uvchksum
 use MOM_interpolate, only : init_external_field, time_interp_external, time_interp_external_init
 use MOM_interpolate, only : external_field
+use iso_fortran_env, only : real64
+use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
 
 implicit none ; private
 
@@ -79,6 +81,8 @@ public shelf_calc_flux, initialize_ice_shelf, ice_shelf_end, ice_shelf_query
 public ice_shelf_save_restart, solo_step_ice_shelf, add_shelf_forces
 public initialize_ice_shelf_fluxes, initialize_ice_shelf_forces
 public ice_sheet_calving_to_ocean_sfc
+public update_ice_shelf_geometry
+public query_ice_shelf_thermodynamic_forcing
 
 ! A note on unit descriptions in comments: MOM6 uses units that can be rescaled for dimensional
 ! consistency testing. These are noted in comments with units like Z, H, L, and T, along with
@@ -132,6 +136,10 @@ type, public :: ice_shelf_CS ; private
   real :: col_mass_melt_threshold !< An ocean column mass below the iceshelf below which melting
                        !! does not occur [R Z ~> kg m-2]
   logical :: mass_from_file !< Read the ice shelf mass from a file every dt
+  logical :: geometry_from_file !< Read ice-shelf geometry from a file every dt
+  logical :: geometry_read_bed !< Read bed elevation with prescribed shelf geometry
+  logical :: geometry_read_grounded !< Read grounded fraction with prescribed shelf geometry
+  logical :: geometry_read_envelope !< Read wettable-envelope mask with prescribed shelf geometry
   logical :: ustar_shelf_from_vel !< If true, use the surface velocities, and not the previous
                        !! values of the stresses to set ustar.
 
@@ -170,6 +178,8 @@ type, public :: ice_shelf_CS ; private
                                          !! written using the data_override feature (only for MOSAIC grids)
   logical :: override_shelf_movement     !< If true, user code specifies the shelf movement
                                          !! instead of using the dynamic ice-shelf mode.
+  logical :: dynamic_cavity_geometry      !< If true, diagnose fixed-mask dynamic cavity state.
+  logical :: dynamic_cavity_allow_drying  !< If true, continue after would-dry dynamic cavity cells.
   logical :: isthermo                    !< True if the ice shelf can exchange heat and
                                          !! mass with the underlying ocean.
   logical :: threeeq                     !< If true, the 3 equation consistency equations are
@@ -186,6 +196,7 @@ type, public :: ice_shelf_CS ; private
   real    :: min_ocean_mass_float        !< The minimum ocean mass per unit area before the ice
                                          !! shelf is considered to float when constant_sea_level
                                          !! is used [R Z ~> kg m-2]
+  real    :: dynamic_cavity_min_depth_m   !< Minimum prescribed-geometry cavity thickness [m].
   real    :: cutoff_depth                !< Depth above which melt is set to zero (>= 0) [Z ~> m].
   logical :: find_salt_root              !< If true, if true find Sbdry using a quadratic eq.
   real    :: TFr_0_0                     !< The freezing point at 0 pressure and 0 salinity [C ~> degC]
@@ -197,6 +208,7 @@ type, public :: ice_shelf_CS ; private
                                          !! divided by the von Karman constant VK. Was 1/8.
   real :: Vk                             !< Von Karman's constant - dimensionless
   real :: Rc                             !< critical flux Richardson number.
+  logical :: ustar_from_vel_bugfix       !< If true, fixes ice-area weighting of shelf velocity
   logical :: buoy_flux_itt_bug           !< If true, fixes buoyancy iteration bug
   logical :: salt_flux_itt_bug           !< If true, fixes salt iteration bug
   real :: buoy_flux_itt_threshold        !< Buoyancy iteration threshold for convergence
@@ -207,6 +219,7 @@ type, public :: ice_shelf_CS ; private
              id_thermal_driving = -1, id_haline_driving = -1, &
              id_u_ml = -1, id_v_ml = -1, id_sbdry = -1, &
              id_h_shelf = -1, id_dhdt_shelf, id_h_mask = -1, &
+             id_dynamic_cavity_category = -1, &
              id_surf_elev = -1, id_bathym = -1, &
              id_area_shelf_h = -1, &
              id_ustar_shelf = -1, id_shelf_mass = -1, id_mass_flux = -1, &
@@ -230,6 +243,18 @@ type, public :: ice_shelf_CS ; private
 
   type(external_field) :: mass_handle
     !< Handle for reading the time interpolated ice shelf mass from a file
+  type(external_field) :: geometry_thickness_handle
+    !< Handle for reading prescribed ice-shelf thickness from a file
+  type(external_field) :: geometry_base_handle
+    !< Handle for reading prescribed ice-shelf base elevation from a file
+  type(external_field) :: geometry_fraction_handle
+    !< Handle for reading prescribed ice-shelf floating fraction from a file
+  type(external_field) :: geometry_bed_handle
+    !< Handle for reading prescribed bed elevation from a file
+  type(external_field) :: geometry_grounded_handle
+    !< Handle for reading prescribed grounded fraction from a file
+  type(external_field) :: geometry_envelope_handle
+    !< Handle for reading prescribed wettable-envelope mask from a file
   type(external_field) :: area_handle
     !< Handle for reading the time interpolated ice shelf area from a file
 
@@ -422,7 +447,8 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
 
   if (CS%override_shelf_movement) then
     CS%time_step = time_step
-    ! update shelf mass
+    ! update prescribed shelf geometry or mass before calculating melt
+    if (CS%geometry_from_file) call update_shelf_geometry_from_file(G, US, CS, Time, fluxes)
     if (CS%mass_from_file) call update_shelf_mass(G, US, CS, ISS, Time)
   endif
 
@@ -454,7 +480,11 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
       tauy2 = (((asv1 * (sfc_state%tauy_shelf(i,J-1)**2)) + (asv2 * (sfc_state%tauy_shelf(i,J)**2))  ) * I_av)
     endif
     u2_av = (((asu1 * (sfc_state%u(I-1,j)**2)) + (asu2 * sfc_state%u(I,j)**2)) * I_au)
-    v2_av = (((asv1 * (sfc_state%v(i,J-1)**2)) + (asu2 * sfc_state%v(i,J)**2)) * I_av)
+    if (CS%ustar_from_vel_bugfix) then
+      v2_av = (((asv1 * (sfc_state%v(i,J-1)**2)) + (asv2 * sfc_state%v(i,J)**2)) * I_av)
+    else
+      v2_av = (((asv1 * (sfc_state%v(i,J-1)**2)) + (asu2 * sfc_state%v(i,J)**2)) * I_av)
+    endif
 
     if ((taux2 + tauy2 > 0.0) .and. .not.CS%ustar_shelf_from_vel) then
       if (CS%ustar_max >= 0.0) then
@@ -827,7 +857,7 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
     call IS_dynamics_post_data(time_step, Time, CS%dCS, ISS, G)
   endif
 
-  if (CS%shelf_mass_is_dynamic) &
+  if (CS%active_shelf_dynamics) &
     call write_ice_shelf_energy(CS%dCS, G, US, ISS%mass_shelf, ISS%area_shelf_h, Time, &
                                 time_step=real_to_time(US%T_to_s*time_step) )
 
@@ -855,6 +885,8 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
   if (CS%id_exch_vel_s > 0) call post_data(CS%id_exch_vel_s, exch_vel_s, CS%diag)
   if (CS%id_h_shelf > 0) call post_data(CS%id_h_shelf, ISS%h_shelf, CS%diag)
   if (CS%id_dhdt_shelf > 0) call post_data(CS%id_dhdt_shelf, ISS%dhdt_shelf, CS%diag)
+  if (CS%id_dynamic_cavity_category > 0) &
+    call post_data(CS%id_dynamic_cavity_category, ISS%dynamic_cavity_category, CS%diag)
   if (CS%id_h_mask > 0) call post_data(CS%id_h_mask,ISS%hmask,CS%diag)
   if (CS%active_shelf_dynamics) &
       call process_and_post_scalar_data(CS, vaf0, vaf0_A, vaf0_G, Itime_step, dh_adott, dh_bdott)
@@ -1099,6 +1131,307 @@ subroutine add_shelf_forces(Ocn_grid, US, CS, forces_in, do_shelf_area, external
 
 end subroutine add_shelf_forces
 
+!> Replace fixed-grid ice-shelf geometry with values imported from a land-ice component.
+subroutine update_ice_shelf_geometry(CS, G, US, thickness, base_elevation, floating_fraction, &
+                                     is_in, ie_in, js_in, je_in, fluxes_in, flux_tmp_in, &
+                                     dynamic_cavity_geometry, dynamic_cavity_allow_drying, &
+                                     dynamic_cavity_min_depth_m, bed_elevation, grounded_fraction, wettable_envelope)
+  type(ice_shelf_CS),    pointer       :: CS   !< This module's control structure.
+  type(ocean_grid_type), intent(in)    :: G    !< The ocean grid, which remains fixed.
+  type(unit_scale_type), intent(in)    :: US   !< A dimensional unit scaling type.
+  integer,               intent(in)    :: is_in, ie_in, js_in, je_in
+  real,                  intent(in)    :: thickness(is_in:ie_in,js_in:je_in)
+  real,                  intent(in)    :: base_elevation(is_in:ie_in,js_in:je_in)
+  real,                  intent(in)    :: floating_fraction(is_in:ie_in,js_in:je_in)
+  type(forcing),         intent(inout) :: fluxes_in
+  type(forcing),         intent(inout), optional :: flux_tmp_in
+  logical,               intent(in), optional :: dynamic_cavity_geometry
+  logical,               intent(in), optional :: dynamic_cavity_allow_drying
+  real,                  intent(in), optional :: dynamic_cavity_min_depth_m
+  real,                  intent(in), optional :: bed_elevation(is_in:ie_in,js_in:je_in)
+  real,                  intent(in), optional :: grounded_fraction(is_in:ie_in,js_in:je_in)
+  real,                  intent(in), optional :: wettable_envelope(is_in:ie_in,js_in:je_in)
+
+  type(ice_shelf_state), pointer :: ISS => NULL()
+  character(len=256) :: mesg
+  real, parameter :: frac_eps = 1.0e-10
+  real, parameter :: thick_eps_m = 1.0e-6
+  logical :: v2_dynamic, allow_drying, desired_wet, desired_floating, in_cavity_envelope
+  logical :: desired_grounded, possible_open, possible_floating
+  real :: min_cavity_m
+  real :: frac, thick_m, base_m, bed_m, grounded_frac, envelope_frac, thick_z, base_z, old_frac, old_h_m, cavity_m
+  real :: max_delta_h, max_delta_frac, area_sum, min_failed_cavity_m, max_failed_frac
+  real :: open_area_sum, floating_area_sum, closed_area_sum, outside_envelope_area_sum, would_dry_area_sum
+  integer :: i, j, active_count, cleared_count, invalid_count, cavity_cleared_count
+  integer :: open_ocean_count, floating_cavity_count, grounded_closed_count, thin_cavity_count
+  integer :: outside_envelope_count, would_dry_count, grounded_diag_count
+
+  if (.not. associated(CS)) call MOM_error(FATAL, "update_ice_shelf_geometry: unassociated control structure")
+  if (.not. associated(CS%ISS)) call MOM_error(FATAL, "update_ice_shelf_geometry: unassociated shelf state")
+  ISS => CS%ISS
+  v2_dynamic = .false.
+  allow_drying = .false.
+  min_cavity_m = 1.0
+  if (present(dynamic_cavity_geometry)) v2_dynamic = dynamic_cavity_geometry
+  if (present(dynamic_cavity_allow_drying)) allow_drying = dynamic_cavity_allow_drying
+  if (present(dynamic_cavity_min_depth_m)) min_cavity_m = dynamic_cavity_min_depth_m
+  if (min_cavity_m < 0.0) call MOM_error(FATAL, "update_ice_shelf_geometry: negative dynamic cavity depth")
+  ISS%dynamic_cavity_category(:,:) = 0.0
+
+  active_count = 0
+  cleared_count = 0
+  invalid_count = 0
+  cavity_cleared_count = 0
+  open_ocean_count = 0
+  floating_cavity_count = 0
+  grounded_closed_count = 0
+  thin_cavity_count = 0
+  outside_envelope_count = 0
+  would_dry_count = 0
+  grounded_diag_count = 0
+  max_delta_h = 0.0
+  max_delta_frac = 0.0
+  area_sum = 0.0
+  open_area_sum = 0.0
+  floating_area_sum = 0.0
+  closed_area_sum = 0.0
+  outside_envelope_area_sum = 0.0
+  would_dry_area_sum = 0.0
+  min_failed_cavity_m = min_cavity_m
+  max_failed_frac = 0.0
+
+  do j = js_in, je_in ; do i = is_in, ie_in
+    thick_m = thickness(i,j)
+    base_m = base_elevation(i,j)
+    frac = floating_fraction(i,j)
+    bed_m = 0.0
+    grounded_frac = -1.0
+    envelope_frac = 0.0
+    if (present(bed_elevation)) bed_m = bed_elevation(i,j)
+    if (present(grounded_fraction)) grounded_frac = grounded_fraction(i,j)
+    if (present(wettable_envelope)) envelope_frac = wettable_envelope(i,j)
+
+    if (.not. ieee_is_finite(thick_m) .or. .not. ieee_is_finite(base_m) .or. &
+        .not. ieee_is_finite(frac)) then
+      invalid_count = invalid_count + 1
+      cycle
+    endif
+    if (present(bed_elevation)) then
+      if (.not. ieee_is_finite(bed_m)) then
+        invalid_count = invalid_count + 1
+        cycle
+      endif
+    endif
+    desired_grounded = .false.
+    if (present(grounded_fraction)) then
+      if (.not. ieee_is_finite(grounded_frac) .or. grounded_frac < -frac_eps .or. &
+          grounded_frac > 1.0 + frac_eps) then
+        invalid_count = invalid_count + 1
+        cycle
+      endif
+      desired_grounded = grounded_frac > frac_eps
+      if (desired_grounded) grounded_diag_count = grounded_diag_count + 1
+    endif
+    if (present(wettable_envelope)) then
+      if (.not. ieee_is_finite(envelope_frac) .or. envelope_frac < -frac_eps .or. &
+          envelope_frac > 1.0 + frac_eps) then
+        invalid_count = invalid_count + 1
+        cycle
+      endif
+    endif
+    if (frac < -frac_eps .or. frac > 1.0 + frac_eps) then
+      invalid_count = invalid_count + 1
+      cycle
+    endif
+    if (frac < frac_eps) frac = 0.0
+    if (frac > 1.0 - frac_eps) frac = 1.0
+    if (thick_m < -thick_eps_m) then
+      invalid_count = invalid_count + 1
+      cycle
+    endif
+
+    old_h_m = ISS%h_shelf(i,j) * US%Z_to_m
+    old_frac = 0.0
+    if (G%areaT(i,j) > 0.0) old_frac = min(1.0, ISS%area_shelf_h(i,j) * G%IareaT(i,j))
+    base_z = base_m * US%m_to_Z
+    cavity_m = (G%bathyT(i,j) + G%Z_ref + base_z) * US%Z_to_m
+    in_cavity_envelope = (G%mask2dT(i,j) > 0.0 .or. old_frac > frac_eps .or. envelope_frac > frac_eps)
+    possible_open = (thick_m <= thick_eps_m .and. in_cavity_envelope)
+    possible_floating = (frac > 0.0 .and. thick_m > thick_eps_m .and. .not. desired_grounded)
+    desired_floating = (possible_floating .and. cavity_m >= min_cavity_m)
+    desired_wet = possible_open .or. desired_floating
+
+    if (v2_dynamic) then
+      if (possible_open) then
+        open_ocean_count = open_ocean_count + 1
+        open_area_sum = open_area_sum + G%areaT(i,j)
+        ISS%dynamic_cavity_category(i,j) = 1.0
+      elseif (desired_floating) then
+        floating_cavity_count = floating_cavity_count + 1
+        floating_area_sum = floating_area_sum + G%areaT(i,j)
+        ISS%dynamic_cavity_category(i,j) = 2.0
+      elseif (possible_floating .and. cavity_m < min_cavity_m) then
+        thin_cavity_count = thin_cavity_count + 1
+        grounded_closed_count = grounded_closed_count + 1
+        closed_area_sum = closed_area_sum + G%areaT(i,j)
+        ISS%dynamic_cavity_category(i,j) = 4.0
+      elseif (thick_m > thick_eps_m .or. desired_grounded .or. frac > 0.0) then
+        grounded_closed_count = grounded_closed_count + 1
+        closed_area_sum = closed_area_sum + G%areaT(i,j)
+        if (thick_m > thick_eps_m .or. desired_grounded) ISS%dynamic_cavity_category(i,j) = 3.0
+      endif
+      if (desired_wet .and. .not. in_cavity_envelope) then
+        outside_envelope_count = outside_envelope_count + 1
+        outside_envelope_area_sum = outside_envelope_area_sum + G%areaT(i,j)
+        ISS%dynamic_cavity_category(i,j) = 5.0
+      endif
+      if ((.not. desired_wet) .and. in_cavity_envelope) then
+        would_dry_count = would_dry_count + 1
+        would_dry_area_sum = would_dry_area_sum + G%areaT(i,j)
+        ISS%dynamic_cavity_category(i,j) = 6.0
+      endif
+    endif
+
+    if (frac <= 0.0 .or. thick_m <= thick_eps_m) then
+      ISS%h_shelf(i,j) = 0.0
+      ISS%mass_shelf(i,j) = 0.0
+      ISS%area_shelf_h(i,j) = 0.0
+      ISS%hmask(i,j) = 0.0
+      cleared_count = cleared_count + 1
+    else
+      if (G%areaT(i,j) <= 0.0) then
+        invalid_count = invalid_count + 1
+        cycle
+      endif
+      if (cavity_m < min_cavity_m) then
+        min_failed_cavity_m = min(min_failed_cavity_m, cavity_m)
+        max_failed_frac = max(max_failed_frac, frac)
+        ISS%h_shelf(i,j) = 0.0
+        ISS%mass_shelf(i,j) = 0.0
+        ISS%area_shelf_h(i,j) = 0.0
+        ISS%hmask(i,j) = 0.0
+        cavity_cleared_count = cavity_cleared_count + 1
+        cycle
+      endif
+      if (.not. in_cavity_envelope) then
+        if (v2_dynamic) then
+          ISS%h_shelf(i,j) = 0.0
+          ISS%mass_shelf(i,j) = 0.0
+          ISS%area_shelf_h(i,j) = 0.0
+          ISS%hmask(i,j) = 0.0
+        else
+          invalid_count = invalid_count + 1
+        endif
+        cycle
+      endif
+      thick_z = thick_m * US%m_to_Z
+      ISS%h_shelf(i,j) = thick_z
+      ISS%mass_shelf(i,j) = CS%density_ice * thick_z
+      ISS%area_shelf_h(i,j) = frac * G%areaT(i,j)
+      ISS%hmask(i,j) = merge(1.0, 2.0, frac >= 1.0 - frac_eps)
+      active_count = active_count + 1
+      area_sum = area_sum + ISS%area_shelf_h(i,j)
+    endif
+
+    max_delta_h = max(max_delta_h, abs(ISS%h_shelf(i,j) * US%Z_to_m - old_h_m))
+    if (G%areaT(i,j) > 0.0) then
+      max_delta_frac = max(max_delta_frac, abs(min(1.0, ISS%area_shelf_h(i,j) * G%IareaT(i,j)) - old_frac))
+    endif
+  enddo ; enddo
+
+  call sum_across_PEs(active_count)
+  call sum_across_PEs(cleared_count)
+  call sum_across_PEs(invalid_count)
+  call sum_across_PEs(cavity_cleared_count)
+  call sum_across_PEs(open_ocean_count)
+  call sum_across_PEs(floating_cavity_count)
+  call sum_across_PEs(grounded_closed_count)
+  call sum_across_PEs(thin_cavity_count)
+  call sum_across_PEs(outside_envelope_count)
+  call sum_across_PEs(would_dry_count)
+  call sum_across_PEs(grounded_diag_count)
+  call sum_across_PEs(area_sum)
+  call sum_across_PEs(open_area_sum)
+  call sum_across_PEs(floating_area_sum)
+  call sum_across_PEs(closed_area_sum)
+  call sum_across_PEs(outside_envelope_area_sum)
+  call sum_across_PEs(would_dry_area_sum)
+  call max_across_PEs(max_delta_h)
+  call max_across_PEs(max_delta_frac)
+  min_failed_cavity_m = -min_failed_cavity_m
+  call max_across_PEs(min_failed_cavity_m)
+  min_failed_cavity_m = -min_failed_cavity_m
+  call max_across_PEs(max_failed_frac)
+
+  if (invalid_count > 0) then
+    write(mesg,'("update_ice_shelf_geometry: invalid GLC geometry cells=",i0)') invalid_count
+    call MOM_error(FATAL, trim(mesg))
+  endif
+  if (v2_dynamic .and. outside_envelope_count > 0) then
+    write(mesg,'("update_ice_shelf_geometry: dynamic cavity needs wettable-envelope cells=",i0, &
+      &" area_m2=",es14.6,"; pre-wet the MOM grid/mesh envelope before enabling v2")') &
+      outside_envelope_count, outside_envelope_area_sum * US%L_to_m * US%L_to_m
+    call MOM_error(FATAL, trim(mesg))
+  endif
+  if (v2_dynamic .and. would_dry_count > 0 .and. .not. allow_drying) then
+    write(mesg,'("update_ice_shelf_geometry: dynamic cavity would dry/reground cells=",i0, &
+      &" area_m2=",es14.6,"; set dynamic_cavity_allow_drying=true only for diagnostic continuation")') &
+      would_dry_count, would_dry_area_sum * US%L_to_m * US%L_to_m
+    call MOM_error(FATAL, trim(mesg))
+  endif
+
+  call pass_var(ISS%area_shelf_h, G%domain, complete=.false.)
+  call pass_var(ISS%h_shelf, G%domain, complete=.false.)
+  call pass_var(ISS%hmask, G%domain, complete=.false.)
+  call pass_var(ISS%dynamic_cavity_category, G%domain, complete=.false.)
+  call pass_var(ISS%mass_shelf, G%domain)
+  call refresh_shelf_fraction(CS, G, fluxes_in)
+  if (present(flux_tmp_in)) call refresh_shelf_fraction(CS, G, flux_tmp_in)
+
+  if (CS%id_area_shelf_h > 0) call post_data(CS%id_area_shelf_h, ISS%area_shelf_h, CS%diag)
+  if (CS%id_shelf_mass > 0) call post_data(CS%id_shelf_mass, ISS%mass_shelf, CS%diag)
+  if (CS%id_h_shelf > 0) call post_data(CS%id_h_shelf, ISS%h_shelf, CS%diag)
+  if (CS%id_dynamic_cavity_category > 0) &
+    call post_data(CS%id_dynamic_cavity_category, ISS%dynamic_cavity_category, CS%diag)
+  if (CS%id_h_mask > 0) call post_data(CS%id_h_mask, ISS%hmask, CS%diag)
+
+  if (is_root_pe()) then
+    write(mesg,'("MOM GLC geometry update: active=",i0," cleared=",i0," cavity_edge_cleared=",i0, &
+      &" min_cavity_cleared_m=",es14.6," max_cleared_frac=",es14.6, &
+      &" shelf_area=",es14.6," max_delta_h_m=",es14.6," max_delta_frac=",es14.6)') &
+      active_count, cleared_count, cavity_cleared_count, min_failed_cavity_m, max_failed_frac, &
+      area_sum * US%L_to_m * US%L_to_m, max_delta_h, max_delta_frac
+    call MOM_mesg(trim(mesg))
+    if (v2_dynamic) then
+      write(mesg,'("MOM dynamic cavity v2: open=",i0," floating=",i0," grounded_closed=",i0, &
+        &" thin_cavity=",i0," grounded_diag=",i0," outside_envelope=",i0," would_dry=",i0, &
+        &" open_area_m2=",es14.6," floating_area_m2=",es14.6," closed_area_m2=",es14.6)') &
+        open_ocean_count, floating_cavity_count, grounded_closed_count, thin_cavity_count, &
+        grounded_diag_count, outside_envelope_count, would_dry_count, &
+        open_area_sum * US%L_to_m * US%L_to_m, floating_area_sum * US%L_to_m * US%L_to_m, &
+        closed_area_sum * US%L_to_m * US%L_to_m
+      call MOM_mesg(trim(mesg))
+      if (allow_drying .and. would_dry_count > 0) &
+        call MOM_mesg("MOM dynamic cavity v2: would-dry cells were diagnosed; horizontal mask was not changed")
+    endif
+  endif
+end subroutine update_ice_shelf_geometry
+
+subroutine refresh_shelf_fraction(CS, G, fluxes)
+  type(ice_shelf_CS),    pointer       :: CS
+  type(ocean_grid_type), intent(in)    :: G
+  type(forcing),         intent(inout) :: fluxes
+
+  integer :: i, j
+
+  if (.not. associated(fluxes%frac_shelf_h)) return
+  fluxes%frac_shelf_h(:,:) = 0.0
+  do j = G%jsd, G%jed ; do i = G%isd, G%ied
+    if (G%areaT(i,j) > 0.0) &
+      fluxes%frac_shelf_h(i,j) = min(1.0, CS%ISS%area_shelf_h(i,j) * G%IareaT(i,j))
+  enddo ; enddo
+end subroutine refresh_shelf_fraction
+
 !> This subroutine adds the ice shelf pressure to the fluxes type.
 subroutine add_shelf_pressure(Ocn_grid, US, CS, fluxes)
   type(ocean_grid_type), intent(in) :: Ocn_grid  !< The ocean's grid structure.
@@ -1246,42 +1579,56 @@ subroutine add_shelf_flux(G, US, CS, sfc_state, fluxes, time_step)
     fluxes%salt_flux(:,:) = 0.0 ; fluxes%vprec(:,:) = 0.0
 
     ! take into account changes in mass (or thickness) when imposing ice shelf mass
-    if (CS%override_shelf_movement .and. CS%mass_from_file) then
+    if (CS%override_shelf_movement .and. (CS%mass_from_file .or. CS%geometry_from_file)) then
       dTime = real_to_time(US%T_to_s*CS%time_step)
 
       ! Compute changes in mass after at least one full time step
       if (CS%Time > dTime) then
         Time0 = CS%Time - dTime
-        do j=js,je ; do i=is,ie
-          last_hmask(i,j) = ISS%hmask(i,j) ; last_area_shelf_h(i,j) = ISS%area_shelf_h(i,j)
-        enddo ; enddo
-        call time_interp_external(CS%mass_handle, Time0, last_mass_shelf, scale=US%kg_m3_to_R*US%m_to_Z)
-        do j=js,je ; do i=is,ie
-          last_h_shelf(i,j) = last_mass_shelf(i,j) / CS%density_ice
-        enddo ; enddo
-
-        ! apply calving
-        if (CS%min_thickness_simple_calve > 0.0) then
-          call ice_shelf_min_thickness_calve(G, last_h_shelf, last_area_shelf_h, last_hmask, &
-                                       CS%min_thickness_simple_calve, halo=0)
-          ! convert to mass again
+        if (CS%geometry_from_file) then
+          call prescribed_geometry_cell_mass(G, US, CS, Time0, last_mass_shelf)
           do j=js,je ; do i=is,ie
-            last_mass_shelf(i,j) = last_h_shelf(i,j) * CS%density_ice
+            if (G%areaT(i,j) > 0.0) then
+              delta_float_mass(i,j) = ISS%mass_shelf(i,j) * min(1.0, ISS%area_shelf_h(i,j) * G%IareaT(i,j)) - &
+                                      last_mass_shelf(i,j)
+            else
+              delta_float_mass(i,j) = 0.0
+            endif
           enddo ; enddo
-        endif
+          delta_mass_shelf = global_area_integral(delta_float_mass, G, tmp_scale=US%RZ_to_kg_m2, &
+                                                  area=G%areaT) / CS%time_step
+        else
+          do j=js,je ; do i=is,ie
+            last_hmask(i,j) = ISS%hmask(i,j) ; last_area_shelf_h(i,j) = ISS%area_shelf_h(i,j)
+          enddo ; enddo
+          call time_interp_external(CS%mass_handle, Time0, last_mass_shelf, scale=US%kg_m3_to_R*US%m_to_Z)
+          do j=js,je ; do i=is,ie
+            last_h_shelf(i,j) = last_mass_shelf(i,j) / CS%density_ice
+          enddo ; enddo
 
-        ! get total ice shelf mass at (Time-dt) and (Time), in kg
-        do j=js,je ; do i=is,ie
-          ! Just consider the change in the mass of the floating shelf.
-          if ((sfc_state%ocean_mass(i,j) > CS%min_ocean_mass_float) .and. &
-              (ISS%area_shelf_h(i,j) > 0.0)) then
-            delta_float_mass(i,j) = ISS%mass_shelf(i,j) - last_mass_shelf(i,j)
-          else
-            delta_float_mass(i,j) = 0.0
+          ! apply calving
+          if (CS%min_thickness_simple_calve > 0.0) then
+            call ice_shelf_min_thickness_calve(G, last_h_shelf, last_area_shelf_h, last_hmask, &
+                                         CS%min_thickness_simple_calve, halo=0)
+            ! convert to mass again
+            do j=js,je ; do i=is,ie
+              last_mass_shelf(i,j) = last_h_shelf(i,j) * CS%density_ice
+            enddo ; enddo
           endif
-        enddo ; enddo
-        delta_mass_shelf = global_area_integral(delta_float_mass, G, tmp_scale=US%RZ_to_kg_m2, &
-                                                area=ISS%area_shelf_h) / CS%time_step
+
+          ! get total ice shelf mass at (Time-dt) and (Time), in kg
+          do j=js,je ; do i=is,ie
+            ! Just consider the change in the mass of the floating shelf.
+            if ((sfc_state%ocean_mass(i,j) > CS%min_ocean_mass_float) .and. &
+                (ISS%area_shelf_h(i,j) > 0.0)) then
+              delta_float_mass(i,j) = ISS%mass_shelf(i,j) - last_mass_shelf(i,j)
+            else
+              delta_float_mass(i,j) = 0.0
+            endif
+          enddo ; enddo
+          delta_mass_shelf = global_area_integral(delta_float_mass, G, tmp_scale=US%RZ_to_kg_m2, &
+                                                  area=ISS%area_shelf_h) / CS%time_step
+        endif
       else! first time step
         delta_mass_shelf = 0.0
       endif
@@ -1348,7 +1695,8 @@ end subroutine add_shelf_flux
 
 !> Initializes shelf model data, parameters and diagnostics
 subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init, directory, forces_in, &
-                                fluxes_in, sfc_state_in, solo_ice_sheet_in, calve_ice_shelf_bergs)
+                                fluxes_in, sfc_state_in, solo_ice_sheet_in, calve_ice_shelf_bergs, &
+                                input_restart_file)
   type(param_file_type),        intent(in)    :: param_file !< A structure to parse for run-time parameters
   type(ocean_grid_type),        pointer       :: ocn_grid   !< The calling ocean model's horizontal grid structure
   type(time_type),              intent(inout) :: Time !< The clock that that will indicate the model time
@@ -1368,6 +1716,7 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
                                                    !! a solo ice-sheet driver.
   logical, optional :: calve_ice_shelf_bergs !< If true, will add point iceberg calving variables to the ice
                                              !! shelf restart
+  character(len=*), optional, intent(in) :: input_restart_file !< Indicates whether the coupled run is restarting
 
   type(ocean_grid_type), pointer :: G  => NULL(), OG  => NULL() ! Pointers to grids for convenience.
   type(unit_scale_type), pointer :: US => NULL() ! Pointer to a structure containing
@@ -1609,6 +1958,31 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
   call get_param(param_file, mdl, "ICE_SHELF_MASS_FROM_FILE", &
                  CS%mass_from_file, "Read the mass of the "//&
                  "ice shelf (every time step) from a file.", default=.false.)
+  call get_param(param_file, mdl, "ICE_SHELF_GEOMETRY_FROM_FILE", &
+                 CS%geometry_from_file, "Read ice-shelf thickness, base elevation, and "//&
+                 "floating fraction from a file every time step.", default=.false.)
+  call get_param(param_file, mdl, "SHELF_GEOMETRY_READ_BED", CS%geometry_read_bed, &
+                 "If true, read bed elevation from the prescribed ice-shelf geometry file.", &
+                 default=.false., do_not_log=.not.CS%geometry_from_file)
+  call get_param(param_file, mdl, "SHELF_GEOMETRY_READ_GROUNDED", CS%geometry_read_grounded, &
+                 "If true, read grounded fraction from the prescribed ice-shelf geometry file.", &
+                 default=.false., do_not_log=.not.CS%geometry_from_file)
+  call get_param(param_file, mdl, "SHELF_GEOMETRY_READ_ENVELOPE", CS%geometry_read_envelope, &
+                 "If true, read a wettable-envelope mask from the prescribed ice-shelf geometry file.", &
+                 default=.false., do_not_log=.not.CS%geometry_from_file)
+  call get_param(param_file, mdl, "DYNAMIC_CAVITY_GEOMETRY", CS%dynamic_cavity_geometry, &
+                 "If true, diagnose prescribed ice/ocean cavity changes against the fixed MOM mask.", &
+                 default=.false., do_not_log=.not.CS%geometry_from_file)
+  call get_param(param_file, mdl, "DYNAMIC_CAVITY_ALLOW_DRYING", CS%dynamic_cavity_allow_drying, &
+                 "If true, continue after prescribed geometry would dry a wet MOM cell.", &
+                 default=.false., do_not_log=.not.CS%geometry_from_file)
+  call get_param(param_file, mdl, "DYNAMIC_CAVITY_MIN_DEPTH_M", CS%dynamic_cavity_min_depth_m, &
+                 "Minimum cavity thickness for prescribed geometry updates.", units="m", &
+                 default=1.0, do_not_log=.not.CS%geometry_from_file)
+  if (CS%geometry_from_file .and. .not.CS%override_shelf_movement) call MOM_error(FATAL, &
+       "ICE_SHELF_GEOMETRY_FROM_FILE requires OVERRIDE_SHELF_MOVEMENT = True.")
+  if (CS%geometry_from_file .and. CS%mass_from_file) call MOM_error(FATAL, &
+       "ICE_SHELF_GEOMETRY_FROM_FILE and ICE_SHELF_MASS_FROM_FILE are mutually exclusive.")
 
   if (CS%find_salt_root) then ! read liquidus coeffs.
     call get_param(param_file, mdl, "TFREEZE_S0_P0", CS%TFr_0_0, &
@@ -1686,6 +2060,9 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
   call get_param(param_file, mdl, "ICE_SHELF_RC", CS%Rc, &
                  "Critical flux Richardson number for ice melt ", &
                  units="nondim", default=0.20)
+  call get_param(param_file, mdl, "ICE_SHELF_USTAR_FROM_VEL_BUGFIX", CS%ustar_from_vel_bugfix, &
+                 "Bug fix for ice-area weighting of squared ocean velocities "//&
+                 "used to calculate friction velocity under ice shelves", default=.false.)
   call get_param(param_file, mdl, "ICE_SHELF_BUOYANCY_FLUX_ITT_BUG", CS%buoy_flux_itt_bug, &
                  "Bug fix of buoyancy iteration", default=.true.)
   call get_param(param_file, mdl, "ICE_SHELF_SALT_FLUX_ITT_BUG", CS%salt_flux_itt_bug, &
@@ -1789,18 +2166,24 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
   ISS => CS%ISS
 
   new_sim = .false.
-  if ((dirs%input_filename(1:1) == 'n') .and. &
-      (LEN_TRIM(dirs%input_filename) == 1)) new_sim = .true.
+  if (present(input_restart_file)) then
+    if ((input_restart_file(1:1) == 'n') .and. &
+        (LEN_TRIM(input_restart_file) == 1)) new_sim = .true.
+  elseif ((dirs%input_filename(1:1) == 'n') .and. &
+          (LEN_TRIM(dirs%input_filename) == 1)) then
+    new_sim = .true.
+  endif
 
   ISS%area_shelf_h(:,:)=0.0
   ISS%h_shelf(:,:)=0.0
   ISS%hmask(:,:)=0.0
   ISS%mass_shelf(:,:)=0.0
 
-  if (CS%override_shelf_movement .and. CS%mass_from_file) then
+  if (CS%override_shelf_movement .and. (CS%mass_from_file .or. CS%geometry_from_file)) then
 
-    ! initialize the ids for reading shelf mass from a netCDF
-    call initialize_shelf_mass(G, param_file, CS, ISS)
+    ! initialize the ids for reading prescribed shelf state from netCDF
+    if (CS%mass_from_file) call initialize_shelf_mass(G, param_file, CS, ISS)
+    if (CS%geometry_from_file) call initialize_shelf_geometry(G, param_file, CS)
 
     if (new_sim) then
       ! new simulation, initialize ice thickness as in the static case
@@ -1883,7 +2266,8 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
         'kg m-2 s-1', conversion=US%RZ_T_to_kg_m2s)
   endif
 
-  if (new_sim .and. (.not. (CS%override_shelf_movement .and. CS%mass_from_file))) then
+  if (new_sim .and. (.not. (CS%override_shelf_movement .and. &
+                            (CS%mass_from_file .or. CS%geometry_from_file)))) then
     ! This model is initialized internally or from a file.
     call initialize_ice_thickness(ISS%h_shelf, ISS%area_shelf_h, ISS%hmask, CS%Grid, CS%Grid_in, US, param_file,&
           CS%rotate_index, CS%turns)
@@ -1903,7 +2287,11 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
   elseif (.not.new_sim) then
     ! This line calls a subroutine that reads the initial conditions from a restart file.
     call MOM_mesg("MOM_ice_shelf.F90, initialize_ice_shelf: Restoring ice shelf from file.")
-    call restore_state(dirs%input_filename, dirs%restart_input_dir, Time, G, CS%restart_CSp)
+    if (present(input_restart_file)) then
+      call restore_state('Shelf.res', dirs%restart_input_dir, Time, G, CS%restart_CSp)
+    else
+      call restore_state(dirs%input_filename, dirs%restart_input_dir, Time, G, CS%restart_CSp)
+    endif
 
   endif ! .not. new_sim
 
@@ -1939,7 +2327,7 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
     ISS%water_flux(:,:) = 0.0
   endif
 
-  if (CS%shelf_mass_is_dynamic) &
+  if (CS%active_shelf_dynamics) &
     call initialize_ice_shelf_dyn(param_file, Time, ISS, CS%dCS, G, US, CS%diag, new_sim, CS%Cp_ice, &
     Time_init, directory, solo_ice_sheet_in)
 
@@ -1968,6 +2356,8 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
       'ice shelf thickness', 'm', conversion=US%Z_to_m)
   CS%id_dhdt_shelf = register_diag_field('ice_shelf_model', 'dhdt_shelf', CS%diag%axesT1, CS%Time, &
       'change in ice shelf thickness over time', 'm s-1', conversion=US%Z_to_m*US%s_to_T)
+  CS%id_dynamic_cavity_category = register_diag_field('ice_shelf_model', 'dynamic_cavity_category', &
+      CS%diag%axesT1, CS%Time, 'V2 dynamic cavity category', '1')
   CS%id_mass_flux = register_diag_field('ice_shelf_model', 'mass_flux', CS%diag%axesT1,&
       CS%Time, 'Total mass flux of freshwater across the ice-ocean interface.', &
       'kg/s', conversion=US%RZ_T_to_kg_m2s*US%L_to_m**2)
@@ -2356,6 +2746,194 @@ subroutine initialize_shelf_mass(G, param_file, CS, ISS, new_sim)
   end select
 
 end subroutine initialize_shelf_mass
+
+!> Initializes handles for prescribed time-evolving ice-shelf geometry.
+subroutine initialize_shelf_geometry(G, param_file, CS)
+
+  type(ocean_grid_type), intent(in) :: G   !< The ocean's grid structure.
+  type(param_file_type), intent(in) :: param_file !< A structure to parse for run-time parameters
+  type(ice_shelf_CS),    pointer    :: CS !< A pointer to the ice shelf control structure
+
+  character(len=240) :: inputdir, geometry_file, filename
+  character(len=120) :: thickness_var, base_var, fraction_var, bed_var, grounded_var, envelope_var
+  character(len=40)  :: mdl = "MOM_ice_shelf"
+
+  call time_interp_external_init()
+
+  call get_param(param_file, mdl, "INPUTDIR", inputdir, default=".")
+  inputdir = slasher(inputdir)
+
+  call get_param(param_file, mdl, "SHELF_GEOMETRY_FILE", geometry_file, &
+       "If ICE_SHELF_GEOMETRY_FROM_FILE = True, this is the file from which to read "//&
+       "time-evolving ice-shelf geometry.", default="shelf_geometry.nc")
+  call get_param(param_file, mdl, "SHELF_GEOMETRY_THICKNESS_VAR", thickness_var, &
+       "The variable in SHELF_GEOMETRY_FILE with physical ice thickness.", default="thick")
+  call get_param(param_file, mdl, "SHELF_GEOMETRY_BASE_VAR", base_var, &
+       "The variable in SHELF_GEOMETRY_FILE with ice base elevation.", default="base_elevation")
+  call get_param(param_file, mdl, "SHELF_GEOMETRY_FLOATING_FRACTION_VAR", fraction_var, &
+       "The variable in SHELF_GEOMETRY_FILE with floating ice fraction.", default="floating_fraction")
+
+  filename = trim(slasher(inputdir))//trim(geometry_file)
+  call log_param(param_file, mdl, "INPUTDIR/SHELF_GEOMETRY_FILE", filename)
+
+  CS%geometry_thickness_handle = init_external_field(filename, thickness_var, &
+                                  MOM_domain=CS%Grid_in%Domain, verbose=CS%debug)
+  CS%geometry_base_handle = init_external_field(filename, base_var, &
+                             MOM_domain=CS%Grid_in%Domain, verbose=CS%debug)
+  CS%geometry_fraction_handle = init_external_field(filename, fraction_var, &
+                                 MOM_domain=CS%Grid_in%Domain, verbose=CS%debug)
+
+  if (CS%geometry_read_bed) then
+    call get_param(param_file, mdl, "SHELF_GEOMETRY_BED_VAR", bed_var, &
+         "The variable in SHELF_GEOMETRY_FILE with bed elevation.", default="bed_elevation")
+    CS%geometry_bed_handle = init_external_field(filename, bed_var, &
+                              MOM_domain=CS%Grid_in%Domain, verbose=CS%debug)
+  endif
+
+  if (CS%geometry_read_grounded) then
+    call get_param(param_file, mdl, "SHELF_GEOMETRY_GROUNDED_FRACTION_VAR", grounded_var, &
+         "The variable in SHELF_GEOMETRY_FILE with grounded ice fraction.", default="grounded_fraction")
+    CS%geometry_grounded_handle = init_external_field(filename, grounded_var, &
+                                   MOM_domain=CS%Grid_in%Domain, verbose=CS%debug)
+  endif
+
+  if (CS%geometry_read_envelope) then
+    call get_param(param_file, mdl, "SHELF_GEOMETRY_ENVELOPE_VAR", envelope_var, &
+         "The variable in SHELF_GEOMETRY_FILE with wettable-envelope mask.", default="wettable_envelope")
+    CS%geometry_envelope_handle = init_external_field(filename, envelope_var, &
+                                   MOM_domain=CS%Grid_in%Domain, verbose=CS%debug)
+  endif
+
+  if (.not.file_exists(filename, G%Domain)) call MOM_error(FATAL, &
+       " initialize_shelf_geometry: Unable to open "//trim(filename))
+
+end subroutine initialize_shelf_geometry
+
+!> Reads the prescribed geometry file at Time onto the MOM ice-shelf grid.
+subroutine read_prescribed_shelf_geometry(G, CS, Time, thickness, base, fraction, bed, grounded, envelope)
+  type(ocean_grid_type), intent(in) :: G
+  type(ice_shelf_CS),    pointer    :: CS
+  type(time_type),       intent(in) :: Time
+  real, allocatable, dimension(:,:), intent(out) :: thickness
+  real, allocatable, dimension(:,:), intent(out) :: base
+  real, allocatable, dimension(:,:), intent(out) :: fraction
+  real, allocatable, dimension(:,:), intent(out) :: bed
+  real, allocatable, dimension(:,:), intent(out) :: grounded
+  real, allocatable, dimension(:,:), intent(out) :: envelope
+
+  integer :: is, ie, js, je
+
+  is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec
+  allocate(thickness(is:ie,js:je), source=0.0)
+  allocate(base(is:ie,js:je), source=0.0)
+  allocate(fraction(is:ie,js:je), source=0.0)
+  allocate(bed(is:ie,js:je), source=0.0)
+  allocate(grounded(is:ie,js:je), source=0.0)
+  allocate(envelope(is:ie,js:je), source=0.0)
+
+  call read_one(CS%geometry_thickness_handle, thickness)
+  call read_one(CS%geometry_base_handle, base)
+  call read_one(CS%geometry_fraction_handle, fraction)
+  if (CS%geometry_read_bed) call read_one(CS%geometry_bed_handle, bed)
+  if (CS%geometry_read_grounded) call read_one(CS%geometry_grounded_handle, grounded)
+  if (CS%geometry_read_envelope) call read_one(CS%geometry_envelope_handle, envelope)
+
+contains
+
+  subroutine read_one(handle, field)
+    type(external_field), intent(in) :: handle
+    real, dimension(is:ie,js:je), intent(out) :: field
+
+    real, allocatable, dimension(:,:) :: tmp
+
+    if (CS%rotate_index) then
+      allocate(tmp(CS%Grid_in%isc:CS%Grid_in%iec,CS%Grid_in%jsc:CS%Grid_in%jec), source=0.0)
+      call time_interp_external(handle, Time, tmp)
+      call rotate_array(tmp, CS%turns, field)
+    else
+      allocate(tmp(is:ie,js:je), source=0.0)
+      call time_interp_external(handle, Time, tmp)
+      field(:,:) = tmp(:,:)
+    endif
+    deallocate(tmp)
+  end subroutine read_one
+
+end subroutine read_prescribed_shelf_geometry
+
+!> Updates the ice-shelf geometry from a prescribed geometry file.
+subroutine update_shelf_geometry_from_file(G, US, CS, Time, fluxes)
+  type(ocean_grid_type), intent(in)    :: G
+  type(unit_scale_type), intent(in)    :: US
+  type(ice_shelf_CS),    pointer       :: CS
+  type(time_type),       intent(in)    :: Time
+  type(forcing),         intent(inout) :: fluxes
+
+  real, allocatable, dimension(:,:) :: thickness, base, fraction, bed, grounded, envelope
+
+  call read_prescribed_shelf_geometry(G, CS, Time, thickness, base, fraction, bed, grounded, envelope)
+
+  if (CS%geometry_read_bed .and. CS%geometry_read_grounded) then
+    call update_ice_shelf_geometry(CS, G, US, thickness, base, fraction, G%isc, G%iec, G%jsc, G%jec, fluxes, &
+                                   dynamic_cavity_geometry=CS%dynamic_cavity_geometry, &
+                                   dynamic_cavity_allow_drying=CS%dynamic_cavity_allow_drying, &
+                                   dynamic_cavity_min_depth_m=CS%dynamic_cavity_min_depth_m, &
+                                   bed_elevation=bed, grounded_fraction=grounded, wettable_envelope=envelope)
+  elseif (CS%geometry_read_bed) then
+    call update_ice_shelf_geometry(CS, G, US, thickness, base, fraction, G%isc, G%iec, G%jsc, G%jec, fluxes, &
+                                   dynamic_cavity_geometry=CS%dynamic_cavity_geometry, &
+                                   dynamic_cavity_allow_drying=CS%dynamic_cavity_allow_drying, &
+                                   dynamic_cavity_min_depth_m=CS%dynamic_cavity_min_depth_m, &
+                                   bed_elevation=bed, wettable_envelope=envelope)
+  elseif (CS%geometry_read_grounded) then
+    call update_ice_shelf_geometry(CS, G, US, thickness, base, fraction, G%isc, G%iec, G%jsc, G%jec, fluxes, &
+                                   dynamic_cavity_geometry=CS%dynamic_cavity_geometry, &
+                                   dynamic_cavity_allow_drying=CS%dynamic_cavity_allow_drying, &
+                                   dynamic_cavity_min_depth_m=CS%dynamic_cavity_min_depth_m, &
+                                   grounded_fraction=grounded, wettable_envelope=envelope)
+  else
+    call update_ice_shelf_geometry(CS, G, US, thickness, base, fraction, G%isc, G%iec, G%jsc, G%jec, fluxes, &
+                                   dynamic_cavity_geometry=CS%dynamic_cavity_geometry, &
+                                   dynamic_cavity_allow_drying=CS%dynamic_cavity_allow_drying, &
+                                   dynamic_cavity_min_depth_m=CS%dynamic_cavity_min_depth_m, wettable_envelope=envelope)
+  endif
+
+  deallocate(thickness, base, fraction, bed, grounded, envelope)
+end subroutine update_shelf_geometry_from_file
+
+!> Returns prescribed shelf mass per full cell area for constant-sea-level balancing.
+subroutine prescribed_geometry_cell_mass(G, US, CS, Time, cell_mass)
+  type(ocean_grid_type), intent(in) :: G
+  type(unit_scale_type), intent(in) :: US
+  type(ice_shelf_CS),    pointer    :: CS
+  type(time_type),       intent(in) :: Time
+  real, dimension(SZDI_(G),SZDJ_(G)), intent(out) :: cell_mass
+
+  real, allocatable, dimension(:,:) :: thickness, base, fraction, bed, grounded, envelope
+  real, parameter :: frac_eps = 1.0e-10
+  real, parameter :: thick_eps_m = 1.0e-6
+  real :: frac, thick_m, base_z, cavity_m, thick_z
+  integer :: i, j
+
+  cell_mass(:,:) = 0.0
+  call read_prescribed_shelf_geometry(G, CS, Time, thickness, base, fraction, bed, grounded, envelope)
+
+  do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    frac = min(1.0, max(0.0, fraction(i,j)))
+    thick_m = thickness(i,j)
+    if (thick_m <= thick_eps_m .or. frac <= frac_eps) cycle
+    if (CS%geometry_read_grounded .and. grounded(i,j) > frac_eps) cycle
+    if (G%areaT(i,j) <= 0.0) cycle
+    base_z = base(i,j) * US%m_to_Z
+    cavity_m = (G%bathyT(i,j) + G%Z_ref + base_z) * US%Z_to_m
+    if (cavity_m < CS%dynamic_cavity_min_depth_m) cycle
+    thick_z = thick_m * US%m_to_Z
+    if (CS%min_thickness_simple_calve > 0.0 .and. thick_z < CS%min_thickness_simple_calve) cycle
+    cell_mass(i,j) = CS%density_ice * thick_z * frac
+  enddo ; enddo
+
+  deallocate(thickness, base, fraction, bed, grounded, envelope)
+end subroutine prescribed_geometry_cell_mass
+
 !> This subroutine applies net accumulation/ablation at the top surface to the dynamic ice shelf.
 !! acc_rate[m-s]=surf_mass_flux/density_ice is ablation/accumulation rate
 !! positive for accumulation negative for ablation
@@ -2489,6 +3067,61 @@ subroutine ice_shelf_query(CS, G, frac_shelf_h, mass_shelf, data_override_shelf_
   endif
 
 end subroutine ice_shelf_query
+
+subroutine query_ice_shelf_thermodynamic_forcing(CS, G, US, is, ie, js, je, &
+                                                 basal_mass_flux, basal_heat_flux, &
+                                                 basal_salt_flux, interface_temperature, &
+                                                 active_cells)
+  type(ice_shelf_CS), pointer, intent(in) :: CS
+  type(ocean_grid_type), intent(in)       :: G
+  type(unit_scale_type), intent(in)       :: US
+  integer, intent(in)                     :: is, ie, js, je
+  real(real64), intent(out)               :: basal_mass_flux(is:ie,js:je)
+  real(real64), intent(out)               :: basal_heat_flux(is:ie,js:je)
+  real(real64), intent(out)               :: basal_salt_flux(is:ie,js:je)
+  real(real64), intent(out)               :: interface_temperature(is:ie,js:je)
+  integer, intent(out), optional          :: active_cells
+
+  integer :: i, j
+  integer :: active_cells_local
+
+  basal_mass_flux(:,:) = 0.0_real64
+  basal_heat_flux(:,:) = 0.0_real64
+  basal_salt_flux(:,:) = 0.0_real64
+  interface_temperature(:,:) = 0.0_real64
+  active_cells_local = 0
+
+  if (.not. associated(CS)) then
+    if (present(active_cells)) active_cells = active_cells_local
+    return
+  endif
+  if (.not. associated(CS%ISS)) then
+    if (present(active_cells)) active_cells = active_cells_local
+    return
+  endif
+
+  do j = js, je
+    do i = is, ie
+      if (G%areaT(i,j) <= 0.0) cycle
+      if (CS%ISS%area_shelf_h(i,j) <= 0.0) cycle
+
+      active_cells_local = active_cells_local + 1
+      basal_mass_flux(i,j) = real(CS%ISS%water_flux(i,j) * US%RZ_T_to_kg_m2s, real64)
+      basal_heat_flux(i,j) = real(-CS%ISS%tflux_shelf(i,j) * US%QRZ_T_to_W_m2, real64)
+      basal_salt_flux(i,j) = real(CS%ISS%salt_flux(i,j) * US%RZ_T_to_kg_m2s, real64)
+      interface_temperature(i,j) = real(CS%ISS%tfreeze(i,j) * US%C_to_degC, real64)
+
+      if (.not. ieee_is_finite(basal_mass_flux(i,j)) .or. &
+          .not. ieee_is_finite(basal_heat_flux(i,j)) .or. &
+          .not. ieee_is_finite(basal_salt_flux(i,j)) .or. &
+          .not. ieee_is_finite(interface_temperature(i,j))) then
+        call MOM_error(FATAL, "query_ice_shelf_thermodynamic_forcing: invalid shelf thermo export")
+      endif
+    enddo
+  enddo
+
+  if (present(active_cells)) active_cells = active_cells_local
+end subroutine query_ice_shelf_thermodynamic_forcing
 
 !> Save the ice shelf restart file
 subroutine ice_shelf_save_restart(CS, Time, directory, time_stamped, filename_suffix)
@@ -2627,6 +3260,8 @@ subroutine solo_step_ice_shelf(CS, time_interval, nsteps, Time, min_time_step_in
   if (CS%id_area_shelf_h > 0) call post_data(CS%id_area_shelf_h ,ISS%area_shelf_h,CS%diag)
   if (CS%id_h_shelf > 0)      call post_data(CS%id_h_shelf      ,ISS%h_shelf     ,CS%diag)
   if (CS%id_dhdt_shelf > 0)   call post_data(CS%id_dhdt_shelf   ,ISS%dhdt_shelf  ,CS%diag)
+  if (CS%id_dynamic_cavity_category > 0) &
+      call post_data(CS%id_dynamic_cavity_category, ISS%dynamic_cavity_category, CS%diag)
   if (CS%id_h_mask > 0)       call post_data(CS%id_h_mask       ,ISS%hmask       ,CS%diag)
   call process_and_post_scalar_data(CS, vaf0, vaf0_A, vaf0_G, Ifull_time_step, dh_adott, dh_adott*0.0)
   call disable_averaging(CS%diag)

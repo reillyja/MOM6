@@ -27,6 +27,7 @@ type, public :: ice_shelf_state
     h_shelf => NULL(), &       !< the thickness of the shelf [Z ~> m], redundant with mass but may
                                !! make the code more readable
     dhdt_shelf => NULL(), &       !< the change in thickness of the shelf over time [Z T-1 ~> m s-1]
+    dynamic_cavity_category => NULL(), & !< V2 dynamic cavity diagnostic category [nondim].
     hmask => NULL(),&          !< Mask used to indicate ice-covered or partiall-covered cells
                                !! 1: fully covered, solve for velocity here (for now all
                                !!   ice-covered cells are treated the same, this may change)
@@ -76,6 +77,7 @@ subroutine ice_shelf_state_init(ISS, G)
   allocate(ISS%area_shelf_h(isd:ied,jsd:jed), source=0.0 )
   allocate(ISS%h_shelf(isd:ied,jsd:jed), source=0.0 )
   allocate(ISS%dhdt_shelf(isd:ied,jsd:jed), source=0.0 )
+  allocate(ISS%dynamic_cavity_category(isd:ied,jsd:jed), source=0.0 )
   allocate(ISS%hmask(isd:ied,jsd:jed), source=-2.0 )
 
   allocate(ISS%tflux_ocn(isd:ied,jsd:jed), source=0.0 )
@@ -95,7 +97,8 @@ subroutine ice_shelf_state_end(ISS)
 
   if (.not.associated(ISS)) return
 
-  deallocate(ISS%mass_shelf, ISS%area_shelf_h, ISS%h_shelf, ISS%dhdt_shelf, ISS%hmask)
+  deallocate(ISS%mass_shelf, ISS%area_shelf_h, ISS%h_shelf, ISS%dhdt_shelf, &
+             ISS%dynamic_cavity_category, ISS%hmask)
 
   deallocate(ISS%tflux_ocn, ISS%water_flux, ISS%salt_flux, ISS%tflux_shelf)
   deallocate(ISS%tfreeze)
