@@ -24,6 +24,7 @@ use MOM_variables,     only : accel_diag_ptrs, porous_barrier_type
 use MOM_verticalGrid,  only : verticalGrid_type
 use MOM_wave_interface, only : wave_parameters_CS
 
+use MOM_shelf_front_audit, only: front_enabled, front_cor_terms
 implicit none ; private
 
 public CorAdCalc, CoriolisAdv_init, CoriolisAdv_end, CoriolisAdv_stencil
@@ -212,6 +213,8 @@ subroutine CorAdCalc(u, v, h, uh, vh, CAu, CAv, OBC, AD, G, GV, US, CS, pbv, Wav
   real :: fv1, fv2, fv3, fv4   ! (f+rv)*v at the 4 points surrounding a u points[L T-2 ~> m s-2]
   real :: fu1, fu2, fu3, fu4   ! -(f+rv)*u at the 4 points surrounding a v point [L T-2 ~> m s-2]
   real :: max_fv, max_fu       ! The maximum of the neighboring Coriolis accelerations [L T-2 ~> m s-2]
+  real, allocatable :: audit_fu(:,:,:),audit_fv(:,:,:)
+  real, dimension(SZIB_(G),SZJB_(G)) :: audit_qf
   real :: min_fv, min_fu       ! The minimum of the neighboring Coriolis accelerations [L T-2 ~> m s-2]
 
   real, parameter :: C1_12 = 1.0 / 12.0 ! C1_12 = 1/12 [nondim]
@@ -274,6 +277,10 @@ subroutine CorAdCalc(u, v, h, uh, vh, CAu, CAv, OBC, AD, G, GV, US, CS, pbv, Wav
   eps_vel = 1.0e-10*US%m_s_to_L_T
   h_tiny = GV%Angstrom_H  ! Perhaps this should be set to h_neglect instead.
 
+  if(front_enabled)then
+    allocate(audit_fu(G%IsdB:G%IedB,G%jsd:G%jed,nz),audit_fv(G%isd:G%ied,G%JsdB:G%JedB,nz))
+    audit_fu=0.;audit_fv=0.
+  endif
   stencil = CoriolisAdv_stencil(CS)
 
   if ((CS%Coriolis_Scheme == wenovi7th_PV_ENSTRO) .or. (CS%Coriolis_Scheme == wenovi5th_PV_ENSTRO) .or. &
@@ -321,7 +328,7 @@ subroutine CorAdCalc(u, v, h, uh, vh, CAu, CAv, OBC, AD, G, GV, US, CS, pbv, Wav
 
   !$OMP parallel do default(private) shared(u,v,h,uh,vh,CAu,CAv,G,GV,CS,AD,Area_h,Area_q,&
   !$OMP                        RV,PV,is,ie,js,je,Isq,Ieq,Jsq,Jeq,Is_q,Ie_q,Js_q,Je_q,nz,vol_neglect,&
-  !$OMP                        h_tiny,OBC,eps_vel,area_neglect,pbv,Stokes_VF,stencil)
+  !$OMP                        h_tiny,OBC,eps_vel,area_neglect,pbv,Stokes_VF,stencil,audit_fu,audit_fv,front_enabled)
   do k=1,nz
 
     ! Here the second order accurate layer potential vorticities, q,
@@ -1160,6 +1167,21 @@ subroutine CorAdCalc(u, v, h, uh, vh, CAu, CAv, OBC, AD, G, GV, US, CS, pbv, Wav
       enddo ; enddo
     endif
 
+    ! Pure linear Coriolis evaluated with the centered Sadourny stencil.
+    ! Native energy-dissipating bias remains a separate diagnosed residual.
+    if(front_enabled.and.CS%Coriolis_Scheme==SADOURNY75_ENERGY)then
+      do J=Js_q,Je_q ; do I=Is_q,Ie_q
+        audit_qf(I,J)=G%CoriolisBu(I,J)*Ih_q(I,J)
+      enddo ; enddo
+      do j=js,je ; do I=Isq,Ieq
+        audit_fu(I,j,k)=0.25*((audit_qf(I,J)*(vh(i+1,J,k)+vh(i,J,k)))+ &
+          (audit_qf(I,J-1)*(vh(i,J-1,k)+vh(i+1,J-1,k))))*G%IdxCu(I,j)
+      enddo ; enddo
+      do J=Jsq,Jeq ; do i=is,ie
+        audit_fv(i,J,k)=-0.25*((audit_qf(I-1,J)*(uh(I-1,j,k)+uh(I-1,j+1,k)))+ &
+          (audit_qf(I,J)*(uh(I,j,k)+uh(I,j+1,k))))*G%IdyCv(i,J)
+      enddo ; enddo
+    endif
     if (associated(AD%rv_x_u) .or. associated(AD%rv_x_v)) then
       ! Calculate the Coriolis-like acceleration due to relative vorticity.
       if (CS%Coriolis_Scheme == SADOURNY75_ENERGY) then
@@ -1202,6 +1224,13 @@ subroutine CorAdCalc(u, v, h, uh, vh, CAu, CAv, OBC, AD, G, GV, US, CS, pbv, Wav
     endif
 
   enddo ! k-loop.
+  if(front_enabled)then
+    if(.not.associated(AD%gradKEu).or..not.associated(AD%gradKEv).or. &
+       .not.associated(AD%rv_x_v).or..not.associated(AD%rv_x_u)) &
+      call MOM_error(FATAL,'SHELF_FRONT_AUDIT missing Coriolis diagnostic storage')
+  endif
+  if(front_enabled.and.CS%Coriolis_Scheme==SADOURNY75_ENERGY) &
+    call front_cor_terms(G,CAu,CAv,AD%gradKEu,AD%gradKEv,AD%rv_x_v,AD%rv_x_u,audit_fu,audit_fv)
 
   ! Here the various Coriolis-related derived quantities are offered for averaging.
   if (query_averaging_enabled(CS%diag)) then
@@ -2137,6 +2166,13 @@ subroutine CoriolisAdv_init(Time, G, GV, US, param_file, diag, AD, CS)
      'Depth-integral of Fractional Thickness-weighted Zonal Acceleration from Relative Vorticity', &
      'm2 s-2', conversion=GV%H_to_m*US%L_T2_to_m_s2)
 
+  ! Allocate additional read-only diagnostic storage; never alter native CA.
+  if(front_enabled)then
+    call safe_alloc_ptr(AD%gradKEu, IsdB, IedB, jsd, jed, nz)
+    call safe_alloc_ptr(AD%gradKEv, isd, ied, JsdB, JedB, nz)
+    call safe_alloc_ptr(AD%rv_x_v, IsdB, IedB, jsd, jed, nz)
+    call safe_alloc_ptr(AD%rv_x_u, isd, ied, JsdB, JedB, nz)
+  endif
   ! Allocate memory needed for the diagnostics that have been enabled.
   if ((CS%id_gKEu > 0) .or. (CS%id_hf_gKEu_2d > 0) .or. &
     ! (CS%id_hf_gKEu > 0) .or. &

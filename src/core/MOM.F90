@@ -132,6 +132,7 @@ use MOM_set_visc,              only : set_visc_init, set_visc_end
 use MOM_shared_initialization, only : write_ocean_geometry_file
 use MOM_sponge,                only : init_sponge_diags, sponge_CS
 use MOM_state_initialization,  only : MOM_initialize_state, MOM_initialize_OBCs
+use MOM_state_initialization, only : pressure_displacement_reference, allocate_pressure_displacement_reference
 use MOM_stoch_eos,             only : MOM_stoch_eos_init, MOM_stoch_eos_run, MOM_stoch_eos_CS
 use MOM_stoch_eos,             only : stoch_EOS_register_restarts, post_stoch_EOS_diags, mom_calc_varT
 use MOM_sum_output,            only : write_energy, accumulate_net_input
@@ -179,6 +180,12 @@ use MOM_offline_main,          only : offline_redistribute_residual, offline_dia
 use MOM_offline_main,          only : offline_fw_fluxes_into_ocean, offline_fw_fluxes_out_ocean
 use MOM_offline_main,          only : offline_advection_layer, offline_transport_end
 use MOM_ice_shelf,             only : ice_shelf_CS, ice_shelf_query, initialize_ice_shelf
+use MOM_ice_shelf,             only : advance_linear_shelf_load
+use MOM_ice_shelf,             only : shelf_thermal_enabled, shelf_thermal_observed, shelf_thermal_refresh_due, refresh_shelf_thermal
+use MOM_ice_shelf,             only : prepare_shelf_frazil, accumulate_shelf_thermal
+use MOM_ice_shelf,             only : accumulate_shelf_thermal_applied, shelf_thermal_accounting_fluxes
+use MOM_shelf_front_audit, only: front_configure, front_register, front_begin, front_end
+use MOM_shelf_front_audit, only: front_state, front_put, front_put2, front_context, front_finish
 use MOM_particles_mod,         only : particles, particles_init, particles_run, particles_save_restart, particles_end
 use MOM_particles_mod,         only : particles_to_k_space, particles_to_z_space
 implicit none ; private
@@ -202,6 +209,8 @@ end type MOM_diag_IDs
 !> Control structure for the MOM module, including the variables that describe
 !! the state of the ocean.
 type, public :: MOM_control_struct ; private
+  integer :: thermal_diff_heat_id = -1, thermal_diff_salt_id = -1 !< Observed horizontal diffusion.
+  real, allocatable :: thermal_diff_before(:,:,:) !< Integrated T/S before diffusion [C H], [S H].
   real ALLOCABLE_, dimension(NIMEM_,NJMEM_,NKMEM_) :: &
     h, &            !< layer thickness [H ~> m or kg m-2]
     T, &            !< potential temperature [C ~> degC]
@@ -294,6 +303,13 @@ type, public :: MOM_control_struct ; private
                                      !! so far in this run segment
   logical :: count_calls = .false.   !< If true, count the calls to step_MOM, rather than the
                                      !! number of dynamics steps in nstep_tot
+  logical :: restart_diagnostic_snapshots = .false.
+                    !< If true, write full registered-state snapshots immediately before a
+                    !! coupled advance and after its first synchronized dynamics timestep.
+  integer :: restart_diagnostic_call = 0
+                    !< The number of coupled advances instrumented in this run segment.
+  character(len=240) :: restart_diagnostic_directory = ' '
+                    !< Directory into which opt-in registered-state snapshots are written.
   logical :: debug                   !< If true, write verbose checksums for debugging purposes.
   logical :: debug_OBCs              !< If true, write verbose OBC values for debugging purposes.
   integer :: ntrunc                  !< number u,v truncations since last call to write_energy
@@ -478,6 +494,7 @@ end type MOM_control_struct
 public initialize_MOM, finish_MOM_initialization, MOM_end
 public step_MOM, step_offline
 public extract_surface_state, get_ocean_stocks
+public prepare_coupled_shelf_thermal
 public get_MOM_state_elements, MOM_state_is_synchronized
 public allocate_surface_state, deallocate_surface_state
 public save_MOM_restart
@@ -520,7 +537,7 @@ contains
 !! occur inside of diabatic.
 subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS, &
                     Waves, do_dynamics, do_thermodynamics, start_cycle, &
-                    end_cycle, cycle_length, reset_therm)
+                    end_cycle, cycle_length, reset_therm, coupled_shelf)
   type(mech_forcing), target, intent(inout) :: forces_in !< A structure with the driving mechanical forces
   type(forcing), target, intent(inout) :: fluxes_in  !< A structure with pointers to themodynamic,
                                                      !! tracer and mass exchange forcing fields
@@ -545,6 +562,7 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
   logical,  optional, intent(in)    :: reset_therm   !< This indicates whether the running sums of
                                                      !! thermodynamic quantities should be reset.
                                                      !! If missing, this is like start_cycle.
+  type(ice_shelf_CS), optional, pointer :: coupled_shelf !< Opt-in mechanical-load trajectory.
 
   ! local variables
   type(ocean_grid_type),   pointer :: G => NULL()  ! pointer to a structure containing
@@ -576,6 +594,7 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
   real :: rel_time = 0.0  ! relative time since start of this call [T ~> s].
 
   logical :: do_advection    ! If true, do tracer advection.
+  character(len=240) :: restart_diagnostic_file !< Diagnostic state filename.
   logical :: do_diabatic     ! If true, do diabatic update.
   logical :: thermo_does_span_coupling ! If true,thermodynamic (diabatic) forcing spans
                                        ! multiple coupling timesteps.
@@ -636,6 +655,16 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
   cycle_end = .true. ; if (present(end_cycle)) cycle_end = end_cycle
   cycle_time = time_interval ; if (present(cycle_length)) cycle_time = cycle_length
   therm_reset = cycle_start ; if (present(reset_therm)) therm_reset = reset_therm
+
+  if (CS%restart_diagnostic_snapshots) then
+    if (.not.(cycle_start .and. cycle_end .and. do_dyn .and. do_thermo)) &
+      call MOM_error(FATAL, "RESTART_DIAGNOSTIC_SNAPSHOTS requires a complete single call to step_MOM.")
+    write(restart_diagnostic_file, '("M18_MOM_snapshot_entry_step_",I6.6,".res.nc")') &
+      CS%restart_diagnostic_call
+    call save_restart(CS%restart_diagnostic_directory, Time_start, G_in, CS%restart_CS, &
+                      filename=trim(restart_diagnostic_file), GV=GV)
+  endif
+
 
   call cpu_clock_begin(id_clock_ocean)
   call cpu_clock_begin(id_clock_other)
@@ -782,8 +811,12 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
   if (therm_reset) then
     CS%time_in_thermo_cycle = 0.0
     if (associated(CS%tv%frazil)) then
-      CS%tv%frazil(:,:) = 0.0
-      CS%tv%frazil_was_reset = .true.
+      ! A shelf-only reservoir is consumed explicitly, never silently reset
+      ! when a new external interval starts or a cell changes eligibility.
+      if (.not.associated(CS%tv%shelf_frazil_mask)) then
+        CS%tv%frazil(:,:) = 0.0
+        CS%tv%frazil_was_reset = .true.
+      endif
     endif
     if (associated(CS%tv%salt_deficit))  CS%tv%salt_deficit(:,:)  = 0.0
     if (associated(CS%tv%TempxPmE))      CS%tv%TempxPmE(:,:)      = 0.0
@@ -810,7 +843,13 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
     if (nonblocking_p_surf_update) &
       call complete_group_pass(pass_tau_ustar_psurf, G%Domain, clock=id_clock_pass)
 
-    if (CS%interp_p_surf) then
+    if (present(coupled_shelf)) then
+      if (CS%interp_p_surf .or. CS%rotate_index .or. CS%diabatic_first .or. &
+          abs(CS%dt_therm-CS%dt) > 0.001 .or. abs(CS%dt_tr_adv-CS%dt) > 0.001) &
+        call MOM_error(FATAL, 'Linear shelf load requires unrotated synchronized DT and no generic pressure interpolation')
+      if (.not.associated(CS%p_surf_end)) allocate(CS%p_surf_end(isd:ied,jsd:jed))
+      if (.not.associated(CS%p_surf_begin)) allocate(CS%p_surf_begin(isd:ied,jsd:jed))
+    elseif (CS%interp_p_surf) then
       if (.not.associated(CS%p_surf_end))   allocate(CS%p_surf_end(isd:ied,jsd:jed))
       if (.not.associated(CS%p_surf_begin)) allocate(CS%p_surf_begin(isd:ied,jsd:jed))
       if (.not.CS%p_surf_prev_set) then
@@ -858,6 +897,9 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
     CS%Time = Time_start + real_to_time(rel_time - 0.5*dt, unscale=US%T_to_s)
     ! Set the local time to the end of the time step.
     Time_local = Time_start + real_to_time(rel_time, unscale=US%T_to_s)
+    call front_begin(G, GV, US, Time_start+real_to_time(rel_time-dt, unscale=US%T_to_s), dt)
+    call front_context('entry', dt, 0.0)
+    call front_state('entry',G,GV,US,h,u,v,CS%tv)
 
     if (showCallTree) call callTree_enter("DT cycles (step_MOM) n=",n)
 
@@ -950,7 +992,29 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
           bbl_time_int = min(dt_therm, cycle_time)
       endif
 
-      if (CS%interp_p_surf) then
+      if (present(coupled_shelf)) then
+        if (shelf_thermal_observed(coupled_shelf)) then
+          call prepare_shelf_frazil(coupled_shelf, G, GV, CS%h, CS%tv, transfer=.false.)
+          if (shelf_thermal_refresh_due(coupled_shelf, &
+              Time_start+real_to_time(rel_time-dt, unscale=US%T_to_s))) then
+            call extract_surface_state(CS, sfc_state)
+            call prepare_shelf_frazil(coupled_shelf, G, GV, CS%h, CS%tv, transfer=.true.)
+            call refresh_shelf_thermal(coupled_shelf, G, US, forces, fluxes, sfc_state, &
+                Time_start+real_to_time(rel_time-dt, unscale=US%T_to_s))
+          endif
+          call accumulate_shelf_thermal(coupled_shelf, G, US, CS%h, CS%tv, GV, &
+              Time_start+real_to_time(rel_time-dt, unscale=US%T_to_s), dt)
+        endif
+        call advance_linear_shelf_load(coupled_shelf, G, GV, US, forces, fluxes, &
+            Time_start+real_to_time(rel_time-dt, unscale=US%T_to_s), dt, &
+            CS%p_surf_begin, CS%p_surf_end)
+        call front_put2('load_p_begin',CS%p_surf_begin,G,'Pa')
+        call front_put2('load_p_end',CS%p_surf_end,G,'Pa',fraction=1.0)
+        if(associated(fluxes%vprec))call front_put2('comp_vprec',fluxes%vprec,G,'kg m-2 s-1')
+        if(associated(fluxes%sens))call front_put2('comp_sens',fluxes%sens,G,'W m-2')
+        if(associated(fluxes%salt_flux))call front_put2('comp_salt',fluxes%salt_flux,G,'kg m-2 s-1')
+        if (associated(CS%tv%p_surf)) CS%tv%p_surf = CS%p_surf_end
+      elseif (CS%interp_p_surf) then
         wt_end = real(n) / real(n_max)
         wt_beg = real(n-1) / real(n_max)
         do j=jsd,jed ; do i=isd,ied
@@ -975,7 +1039,9 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
       endif
 
       if (do_advection) then ! Do advective transport and lateral tracer mixing.
+        call front_context('tracer',dt_tradv_here,1.0)
         call step_MOM_tracer_dyn(CS, G, GV, US, h, Time_local)
+        call front_state('tracer',G,GV,US,h,u,v,CS%tv)
         if (CS%diabatic_first .and. abs(CS%t_dyn_rel_thermo) > 1e-6*dt) call MOM_error(FATAL, &
                 "step_MOM: Mismatch between the dynamics and diabatic times "//&
                 "with DIABATIC_FIRST.")
@@ -1010,6 +1076,8 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
       ! Apply diabatic forcing, do mixing, and regrid.
       call step_MOM_thermo(CS, G, GV, US, u, v, h, CS%tv, fluxes, dtdia, &
                            Time_local, .false., Waves=Waves)
+      call front_context('thermo',dtdia,1.0)
+      call front_state('thermo',G,GV,US,h,u,v,CS%tv)
       if ( CS%use_ALE_algorithm ) &
         call ALE_regridding_and_remapping(CS, G, GV, US, u, v, h, CS%tv, dtdia, Time_local)
       call post_diabatic_halo_updates(CS, G, GV, US, u, v, h, CS%tv)
@@ -1065,9 +1133,28 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
     endif
 
     if (do_dyn .and. .not.CS%count_calls) CS%nstep_tot = CS%nstep_tot + 1
+    if (CS%restart_diagnostic_snapshots .and. (n == 1)) then
+      if (.not.MOM_state_is_synchronized(CS)) &
+        call MOM_error(FATAL, "The first RESTART_DIAGNOSTIC_SNAPSHOTS state is not synchronized.")
+      write(restart_diagnostic_file, '("M18_MOM_snapshot_first_step_",I6.6,".res.nc")') &
+        CS%restart_diagnostic_call
+      call save_restart(CS%restart_diagnostic_directory, Time_local, G_in, CS%restart_CS, &
+                        filename=trim(restart_diagnostic_file), GV=GV)
+    endif
+    if (present(coupled_shelf)) then
+      if (shelf_thermal_observed(coupled_shelf)) &
+        call accumulate_shelf_thermal_applied(coupled_shelf, fluxes, CS%tv, dt, G, GV, US, CS%h, &
+            Time_start+real_to_time(rel_time-dt, unscale=US%T_to_s))
+    endif
+    call front_context('end',dt,1.0)
+    call front_state('end',G,GV,US,h,u,v,CS%tv)
+    call front_end(G)
     if (showCallTree) call callTree_leave("DT cycles (step_MOM)")
 
   enddo ! complete the n loop
+
+  if (CS%restart_diagnostic_snapshots) &
+    CS%restart_diagnostic_call = CS%restart_diagnostic_call + 1
 
   if (CS%count_calls .and. cycle_start) CS%nstep_tot = CS%nstep_tot + 1
 
@@ -1134,11 +1221,15 @@ subroutine step_MOM(forces_in, fluxes_in, sfc_state, Time_start, time_int_in, CS
     if (showCallTree) call callTree_waypoint("Done with end cycle diagnostics (step_MOM)")
   endif
 
+  if (present(coupled_shelf)) &
+    call shelf_thermal_accounting_fluxes(coupled_shelf, fluxes, CS%tv, averaged=.true.)
   ! Accumulate the surface fluxes for assessing conservation
   if (do_thermo .and. fluxes%fluxes_used) &
     call accumulate_net_input(fluxes, sfc_state, CS%tv, fluxes%dt_buoy_accum, &
                               G, US, CS%sum_output_CSp)
 
+  if (present(coupled_shelf)) &
+    call shelf_thermal_accounting_fluxes(coupled_shelf, fluxes, CS%tv, averaged=.false.)
   if (MOM_state_is_synchronized(CS)) &
     call write_energy(CS%u, CS%v, CS%h, CS%tv, Time_local, CS%nstep_tot, &
                       G, GV, US, CS%sum_output_CSp, CS%tracer_flow_CSp, &
@@ -1477,6 +1568,30 @@ end subroutine step_MOM_dynamics
 !> step_MOM_tracer_dyn does tracer advection and lateral diffusion, bringing the
 !! tracers up to date with the changes in state due to the dynamics.  Surface
 !! sources and sinks and remapping are handled via step_MOM_thermo.
+!> Observe the complete native horizontal diffusion operation, without changing state.
+subroutine observe_thermal_diffusion(CS, G, GV, h, before)
+  type(MOM_control_struct), intent(inout) :: CS !< Ocean control structure.
+  type(ocean_grid_type), intent(in) :: G !< Ocean grid.
+  type(verticalGrid_type), intent(in) :: GV !< Vertical grid.
+  real, intent(in) :: h(SZI_(G),SZJ_(G),SZK_(GV)) !< Layer thickness [H ~> m or kg m-2].
+  logical, intent(in) :: before !< Store state or post its exact change.
+  real :: content(SZI_(G),SZJ_(G),2) ! Column temperature and salinity contents [C H], [S H].
+  integer :: i, j, k
+  if (.not.allocated(CS%thermal_diff_before)) return
+  content(:,:,:) = 0.0
+  do k=1,GV%ke ; do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    content(i,j,1) = content(i,j,1)+h(i,j,k)*CS%tv%T(i,j,k)
+    content(i,j,2) = content(i,j,2)+h(i,j,k)*CS%tv%S(i,j,k)
+  enddo ; enddo ; enddo
+  if (before) then
+    CS%thermal_diff_before(:,:,:) = content(:,:,:)
+  else
+    content(:,:,:) = (content(:,:,:)-CS%thermal_diff_before(:,:,:))/CS%t_dyn_rel_adv
+    if (CS%thermal_diff_heat_id > 0) call post_data(CS%thermal_diff_heat_id, content(:,:,1), CS%diag)
+    if (CS%thermal_diff_salt_id > 0) call post_data(CS%thermal_diff_salt_id, content(:,:,2), CS%diag)
+  endif
+end subroutine observe_thermal_diffusion
+
 subroutine step_MOM_tracer_dyn(CS, G, GV, US, h, Time_local)
   type(MOM_control_struct), intent(inout) :: CS     !< control structure
   type(ocean_grid_type),    intent(inout) :: G      !< ocean grid structure
@@ -1529,8 +1644,10 @@ subroutine step_MOM_tracer_dyn(CS, G, GV, US, h, Time_local)
   call advect_tracer(h, CS%uhtr, CS%vhtr, CS%OBC, CS%t_dyn_rel_adv, G, GV, US, &
                      CS%tracer_adv_CSp, CS%tracer_Reg, x_first_in=x_first)
   if (CS%debug) call MOM_tracer_chksum("Post-advect ", CS%tracer_Reg, G)
+  call observe_thermal_diffusion(CS, G, GV, h, before=.true.)
   call tracer_hordiff(h, CS%t_dyn_rel_adv, CS%MEKE, CS%VarMix, CS%visc, G, GV, US, &
                       CS%tracer_diff_CSp, CS%tracer_Reg, CS%tv)
+  call observe_thermal_diffusion(CS, G, GV, h, before=.false.)
   if (CS%debug) call MOM_tracer_chksum("Post-diffuse ", CS%tracer_Reg, G)
   if (showCallTree) call callTree_waypoint("finished tracer advection/diffusion (step_MOM)")
   if (associated(CS%OBC)) then
@@ -1823,10 +1940,15 @@ subroutine ALE_regridding_and_remapping(CS, G, GV, US, u, v, h, tv, dtdia, Time_
   endif
   call cpu_clock_begin(id_clock_ALE)
 
+  call front_context('preale',dtdia,1.0)
+  call front_state('preale',G,GV,US,h,u,v,tv)
   call pre_ALE_diagnostics(G, GV, US, h, u, v, tv, CS%ALE_CSp)
   call ALE_update_regrid_weights(dtdia, CS%ALE_CSp)
   ! Do any necessary adjustments ot the state prior to remapping.
   call pre_ALE_adjustments(G, GV, US, h, tv, CS%tracer_Reg, CS%ALE_CSp, u, v)
+  call front_state('adjusted',G,GV,US,h,u,v)
+  if(associated(tv%T))call front_put('adjusted_T',tv%T,G,'degC')
+  if(associated(tv%S))call front_put('adjusted_S',tv%S,G,'psu')
   ! Adjust the target grids for diagnostics, in case there have been thickness adjustments.
   call diag_update_remap_grids(CS%diag)
 
@@ -1840,6 +1962,8 @@ subroutine ALE_regridding_and_remapping(CS, G, GV, US, u, v, h, tv, dtdia, Time_
   ! Remap all variables from the old grid h onto the new grid h_new
   call ALE_remap_tracers(CS%ALE_CSp, G, GV, h, h_new, CS%tracer_Reg, showCallTree, dtdia, PCM_cell)
 
+  if(associated(tv%T))call front_put('remapped_T',tv%T,G,'degC')
+  if(associated(tv%S))call front_put('remapped_S',tv%S,G,'psu')
   ! Determine the old and new grid thicknesses at velocity points.
   call ALE_remap_set_h_vel(CS%ALE_CSp, G, GV, h, h_old_u, h_old_v, CS%OBC, debug=showCallTree)
   if (CS%remap_uv_using_old_alg) then
@@ -1848,9 +1972,19 @@ subroutine ALE_regridding_and_remapping(CS, G, GV, US, u, v, h, tv, dtdia, Time_
     call ALE_remap_set_h_vel(CS%ALE_CSp, G, GV, h_new, h_new_u, h_new_v, CS%OBC, debug=showCallTree)
   endif
 
+  call front_put('grid_h_new',h_new,G,'m')
+  call front_put('grid_h_old_u',h_old_u,G,'m')
+  call front_put('grid_h_old_v',h_old_v,G,'m')
+  call front_put('grid_h_new_u',h_new_u,G,'m')
+  call front_put('grid_h_new_v',h_new_v,G,'m')
+  call front_put('grid_interface_motion',dzRegrid,G,'m')
+  call front_put('vr_before_u',u,G,'m s-1')
+  call front_put('vr_before_v',v,G,'m s-1')
   ! Remap the velocity components.
   call ALE_remap_velocities(CS%ALE_CSp, G, GV, h_old_u, h_old_v, h_new_u, h_new_v, u, v, showCallTree, &
                             dtdia, allow_preserve_variance=.true.)
+  call front_put('vr_after_u',u,G,'m s-1')
+  call front_put('vr_after_v',v,G,'m s-1')
 
   if (allocated(tv%SpV_avg)) tv%valid_SpV_halo = -1   ! Record that SpV_avg is no longer valid.
 
@@ -1925,6 +2059,7 @@ subroutine ALE_regridding_and_remapping(CS, G, GV, US, u, v, h, tv, dtdia, Time_
 
   call cpu_clock_end(id_clock_remap)
 
+  call front_state('postale',G,GV,US,h,u,v,tv)
   if (showCallTree) call callTree_leave("ALE_regridding_and_remapping(), MOM.F90")
 
 end subroutine ALE_regridding_and_remapping
@@ -2206,7 +2341,7 @@ end subroutine step_offline
 subroutine initialize_MOM(Time, Time_init, param_file, dirs, CS, &
                           Time_in, offline_tracer_mode, input_restart_file, diag_ptr, &
                           count_calls, tracer_flow_CSp,  ice_shelf_CSp, waves_CSp, ensemble_num, &
-                          calve_ice_shelf_bergs)
+                          calve_ice_shelf_bergs, displacement_reference)
   type(time_type), target,   intent(inout) :: Time        !< model time, set in this routine
   type(time_type),           intent(in)    :: Time_init   !< The start time for the coupled model's calendar
   type(param_file_type),     intent(out)   :: param_file  !< structure indicating parameter file to parse
@@ -2231,7 +2366,10 @@ subroutine initialize_MOM(Time, Time_init, param_file, dirs, CS, &
                                                           !! ensemble manager)
   logical, optional :: calve_ice_shelf_bergs !< If true, will add point iceberg calving variables to the ice
                                              !! shelf restart
+  type(pressure_displacement_reference), optional, pointer :: displacement_reference
   ! local variables
+  type(pressure_displacement_reference), pointer :: compensation_ref => NULL()
+  logical :: compensation_static_bug, compensation_constant_level
   type(ocean_grid_type),  pointer :: G => NULL()    ! A pointer to the metric grid use for the run
   type(ocean_grid_type),  pointer :: G_in => NULL() ! Pointer to the input grid
   type(hor_index_type),   pointer :: HI => NULL()   ! A hor_index_type for array extents
@@ -2363,6 +2501,7 @@ subroutine initialize_MOM(Time, Time_init, param_file, dirs, CS, &
   ! Read paths and filenames from namelist and store in "dirs".
   ! Also open the parsed input parameter file(s) and setup param_file.
   call get_MOM_input(param_file, dirs, default_input_filename=input_restart_file, ensemble_num=ensemble_num)
+  CS%restart_diagnostic_directory = dirs%restart_output_dir
 
   verbosity = 2 ; call read_param(param_file, "VERBOSITY", verbosity)
   call MOM_set_verbosity(verbosity)
@@ -2384,12 +2523,19 @@ subroutine initialize_MOM(Time, Time_init, param_file, dirs, CS, &
   call get_param(param_file, "MOM", "DO_UNIT_TESTS", do_unit_tests, &
                  "If True, exercises unit tests at model start up.", &
                  default=.false., debuggingParam=.true.)
+  call get_param(param_file, "MOM", "RESTART_DIAGNOSTIC_SNAPSHOTS", &
+                 CS%restart_diagnostic_snapshots, &
+                 "If true, write full registered-state restart diagnostics at step_MOM entry "//&
+                 "advance and after its first synchronized dynamics timestep.", &
+                 default=.false., debuggingParam=.true.)
   if (do_unit_tests) then
     id_clock_unit_tests = cpu_clock_id('(Ocean unit tests)', grain=CLOCK_MODULE)
     call cpu_clock_begin(id_clock_unit_tests)
     call unit_tests(verbosity)
     call cpu_clock_end(id_clock_unit_tests)
   endif
+
+  call front_configure(param_file)
 
   call get_param(param_file, "MOM", "SPLIT", CS%split, &
                  "Use the split time stepping if true.", default=.true.)
@@ -2994,6 +3140,8 @@ subroutine initialize_MOM(Time, Time_init, param_file, dirs, CS, &
   if (use_p_surf_in_EOS) allocate(CS%tv%p_surf(isd:ied,jsd:jed), source=0.0)
   if (use_frazil) then
     allocate(CS%tv%frazil(isd:ied,jsd:jed), source=0.0)
+    ! Only the shelf module supplies this mask in an opt-in coupled probe.
+    ! Allocation is deferred there; no default numerical path changes.
     CS%tv%frazil_was_reset = .true.
   endif
   if (bound_salinity) allocate(CS%tv%salt_deficit(isd:ied,jsd:jed), source=0.0)
@@ -3067,6 +3215,7 @@ subroutine initialize_MOM(Time, Time_init, param_file, dirs, CS, &
   ! Set the fields that are needed for bitwise identical restarting
   ! the time stepping scheme.
   call restart_init(param_file, CS%restart_CS)
+  call front_register(CS%restart_CS)
   restart_CSp => CS%restart_CS
 
   call set_restart_fields(GV, US, param_file, CS, restart_CSp)
@@ -3183,6 +3332,19 @@ subroutine initialize_MOM(Time, Time_init, param_file, dirs, CS, &
   ! Consider removing this later?
   G%ke = GV%ke
 
+  if (present(displacement_reference)) then
+    nullify(displacement_reference)
+    call get_param(param_file, "MOM", "ICE_SHELF_STATIC_COMPENSATION_BUG", compensation_static_bug, &
+                   default=enable_bugs, do_not_log=.true.)
+    call get_param(param_file, "MOM", "CONST_SEA_LEVEL", compensation_constant_level, &
+                   default=.false., do_not_log=.true.)
+    if (.not.compensation_static_bug .and. compensation_constant_level) then
+      if (CS%rotate_index) call MOM_error(FATAL, 'Incremental compensation does not support grid rotation')
+      call allocate_pressure_displacement_reference(compensation_ref, G, GV%ke)
+      displacement_reference => compensation_ref
+    endif
+  endif
+
   if (use_ice_shelf) then
     point_calving = .false. ; if (present(calve_ice_shelf_bergs)) point_calving = calve_ice_shelf_bergs
   endif
@@ -3281,18 +3443,22 @@ subroutine initialize_MOM(Time, Time_init, param_file, dirs, CS, &
   else  ! The model is being run without grid rotation.  This is true of all production runs.
     if (use_ice_shelf) then
       call initialize_ice_shelf(param_file, G, Time, ice_shelf_CSp, diag_ptr, Time_init, &
-                               dirs%output_directory, calve_ice_shelf_bergs=point_calving)
+                               dirs%output_directory, calve_ice_shelf_bergs=point_calving, &
+                               reference_vertical_grid=GV, displacement_reference=compensation_ref)
       allocate(CS%frac_shelf_h(isd:ied, jsd:jed), source=0.0)
       allocate(CS%mass_shelf(isd:ied, jsd:jed), source=0.0)
-      call ice_shelf_query(ice_shelf_CSp,G,CS%frac_shelf_h, CS%mass_shelf)
+      call ice_shelf_query(ice_shelf_CSp,G,CS%frac_shelf_h, CS%mass_shelf, &
+                           displacement_reference=compensation_ref)
       call MOM_initialize_state(CS%u, CS%v, CS%h, CS%tv, Time, G, GV, US, &
           param_file, dirs, restart_CSp, CS%ALE_CSp, CS%tracer_Reg, &
           CS%sponge_CSp, CS%ALE_sponge_CSp, CS%oda_incupd_CSp, CS%OBC, Time_in, &
-          frac_shelf_h=CS%frac_shelf_h, mass_shelf=CS%mass_shelf, OBC_for_bug=CS%OBC)
+          frac_shelf_h=CS%frac_shelf_h, mass_shelf=CS%mass_shelf, OBC_for_bug=CS%OBC, &
+          displacement_reference=compensation_ref)
     else
       call MOM_initialize_state(CS%u, CS%v, CS%h, CS%tv, Time, G, GV, US, &
           param_file, dirs, restart_CSp, CS%ALE_CSp, CS%tracer_Reg, &
-          CS%sponge_CSp, CS%ALE_sponge_CSp, CS%oda_incupd_CSp, CS%OBC, Time_in, OBC_for_bug=CS%OBC)
+          CS%sponge_CSp, CS%ALE_sponge_CSp, CS%oda_incupd_CSp, CS%OBC, Time_in, OBC_for_bug=CS%OBC, &
+          displacement_reference=compensation_ref)
     endif
 
     ! Reset the first direction if it was found in a restart file.
@@ -3493,6 +3659,14 @@ subroutine initialize_MOM(Time, Time_init, param_file, dirs, CS, &
 
   ! Register the volume cell measure (must be one of first diagnostics)
   call register_cell_measure(G, CS%diag, Time)
+  CS%thermal_diff_heat_id = register_diag_field('ocean_model', 'thermal_horizontal_diffusion_heat', &
+      diag%axesT1, Time, 'All horizontal tracer diffusion: exact before/after column heat change', &
+      'W m-2', conversion=GV%H_to_kg_m2*US%Q_to_J_kg*CS%tv%C_p*US%s_to_T)
+  CS%thermal_diff_salt_id = register_diag_field('ocean_model', 'thermal_horizontal_diffusion_salt', &
+      diag%axesT1, Time, 'All horizontal tracer diffusion: exact before/after column salt change', &
+      'kg m-2 s-1', conversion=0.001*GV%H_to_kg_m2*US%S_to_ppt*US%s_to_T)
+  if (CS%thermal_diff_heat_id > 0 .or. CS%thermal_diff_salt_id > 0) &
+    allocate(CS%thermal_diff_before(isd:ied,jsd:jed,2), source=0.0)
 
   call cpu_clock_begin(id_clock_MOM_init)
   ! Diagnose static fields AND associate areas/volumes with axes
@@ -3966,6 +4140,14 @@ end subroutine adjust_ssh_for_p_atm
 !> Set the surface (return) properties of the ocean model by
 !! setting the appropriate fields in sfc_state.  Unused fields
 !! are set to NULL or are unallocated.
+!> Transfer a shelf-only heat deficit before an external interface-flux update.
+subroutine prepare_coupled_shelf_thermal(CS, shelf_CS)
+  type(MOM_control_struct), intent(inout) :: CS !< Master ocean control structure.
+  type(ice_shelf_CS), pointer :: shelf_CS !< Private shelf control structure.
+  if (.not.shelf_thermal_enabled(shelf_CS)) return
+  call prepare_shelf_frazil(shelf_CS, CS%G, CS%GV, CS%h, CS%tv, transfer=.true.)
+end subroutine prepare_coupled_shelf_thermal
+
 subroutine extract_surface_state(CS, sfc_state_in)
   type(MOM_control_struct), intent(inout), target :: CS   !< Master MOM control structure
   type(surface), target, intent(inout) :: sfc_state_in !< transparent ocean surface state
@@ -4495,6 +4677,7 @@ subroutine MOM_end(CS)
   call cpu_clock_begin(id_clock_ocean) ; call cpu_clock_begin(id_clock_MOM_end)
 
   call MOM_sum_output_end(CS%sum_output_CSp)
+  if (allocated(CS%thermal_diff_before)) deallocate(CS%thermal_diff_before)
 
   if (CS%use_ALE_algorithm) call ALE_end(CS%ALE_CSp)
 
@@ -4552,6 +4735,8 @@ subroutine MOM_end(CS)
   if (associated(CS%Hml)) deallocate(CS%Hml)
   if (associated(CS%tv%salt_deficit)) deallocate(CS%tv%salt_deficit)
   if (associated(CS%tv%frazil)) deallocate(CS%tv%frazil)
+  if (associated(CS%tv%shelf_frazil_mask)) deallocate(CS%tv%shelf_frazil_mask)
+  if (associated(CS%tv%shelf_frazil_post_margin)) deallocate(CS%tv%shelf_frazil_post_margin)
   if (allocated(CS%tv%SpV_avg)) deallocate(CS%tv%SpV_avg)
 
   if (associated(CS%tv%T)) then
@@ -4581,6 +4766,7 @@ subroutine MOM_end(CS)
 
   call cpu_clock_end(id_clock_MOM_end) ; call cpu_clock_end(id_clock_ocean)
 
+  call front_finish()
 end subroutine MOM_end
 
 !> \namespace mom

@@ -9,9 +9,12 @@ module MOM_ice_shelf
 
 use MOM_array_transform,      only : rotate_array
 use MOM_constants, only : hlf
+use MOM_state_initialization, only : pressure_displacement_reference, pressure_displacement_depth
+use MOM_verticalGrid, only : verticalGrid_type
+use MOM_variables, only : thermo_var_ptrs
 use MOM_cpu_clock, only : cpu_clock_id, cpu_clock_begin, cpu_clock_end
 use MOM_cpu_clock, only : CLOCK_COMPONENT, CLOCK_ROUTINE
-use MOM_coms,                 only : num_PEs, reproducing_sum
+use MOM_coms,                 only : num_PEs, reproducing_sum, max_across_PEs
 use MOM_data_override,       only : data_override
 use MOM_diag_mediator, only    : MOM_diag_ctrl=>diag_ctrl
 use MOM_IS_diag_mediator, only : post_data=>post_IS_data, post_scalar_data=>post_IS_data_0d
@@ -51,6 +54,7 @@ use MOM_variables, only : rotate_surface_state
 use MOM_forcing_type, only : forcing, allocate_forcing_type, deallocate_forcing_type, MOM_forcing_chksum
 use MOM_forcing_type, only : mech_forcing, allocate_mech_forcing, deallocate_mech_forcing, MOM_mech_forcing_chksum
 use MOM_forcing_type, only : copy_common_forcing_fields, rotate_forcing, rotate_mech_forcing
+use MOM_forcing_type, only : get_net_mass_forcing, set_net_mass_forcing
 use MOM_get_input, only : directories, Get_MOM_input
 use MOM_EOS, only : calculate_density, calculate_density_derivs, calculate_TFreeze, EOS_domain
 use MOM_EOS, only : EOS_type, EOS_init
@@ -68,8 +72,18 @@ use MOM_spatial_means, only : global_area_integral
 use MOM_checksums, only : hchksum, qchksum, chksum, uchksum, vchksum, uvchksum
 use MOM_interpolate, only : init_external_field, time_interp_external, time_interp_external_init
 use MOM_interpolate, only : external_field
+use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
+use iso_fortran_env, only : real64
 
 implicit none ; private
+public :: apply_incremental_compensation
+public :: linear_shelf_load_enabled, prepare_linear_shelf_load, advance_linear_shelf_load
+public :: linear_shelf_diagnostic_fluxes
+public :: shelf_thermal_enabled, shelf_thermal_observed, shelf_thermal_interval, capture_shelf_external_fluxes
+public :: set_sensitivity_exchange_support
+public :: begin_shelf_thermal_exchange, shelf_thermal_refresh_due, refresh_shelf_thermal
+public :: prepare_shelf_frazil, accumulate_shelf_thermal
+public :: accumulate_shelf_thermal_applied, shelf_thermal_accounting_fluxes
 
 #include <MOM_memory.h>
 #ifdef SYMMETRIC_MEMORY_
@@ -83,6 +97,8 @@ public ice_shelf_save_restart, solo_step_ice_shelf, add_shelf_forces
 public initialize_ice_shelf_fluxes, initialize_ice_shelf_forces
 public ice_sheet_calving_to_ocean_sfc
 public adjust_ice_sheet_frazil
+public update_coupled_shelf_load, query_ice_shelf_thermodynamic_forcing
+public ice_shelf_compensation_audit_enabled
 
 ! A note on unit descriptions in comments: MOM6 uses units that can be rescaled for dimensional
 ! consistency testing. These are noted in comments with units like Z, H, L, and T, along with
@@ -136,6 +152,62 @@ type, public :: ice_shelf_CS ; private
   real :: col_mass_melt_threshold !< An ocean column mass below the iceshelf below which melting
                        !! does not occur [R Z ~> kg m-2]
   logical :: mass_from_file !< Read the ice shelf mass from a file every dt
+  character(len=32) :: load_evolution = 'step'
+  real :: ramp_ready = 0.0, ramp_start_s = -1.0, ramp_end_s = -1.0, ramp_applied_s = -1.0
+  real, dimension(:,:), pointer :: ramp_from => NULL(), ramp_to => NULL(), ramp_applied => NULL()
+  real, dimension(:,:), pointer :: ramp_received => NULL(), ramp_base_p => NULL(), ramp_base_p_full => NULL()
+  real, dimension(:,:), pointer :: ramp_base_fp => NULL(), ramp_base_fp_full => NULL()
+  real, dimension(:,:), pointer :: ramp_base_vprec => NULL(), ramp_base_sens => NULL(), ramp_base_salt => NULL()
+  real, dimension(:,:), pointer :: ramp_int_vprec => NULL(), ramp_int_sens => NULL(), ramp_int_salt => NULL()
+  real, dimension(:,:), pointer :: ramp_last_vprec => NULL(), ramp_last_sens => NULL(), ramp_last_salt => NULL()
+  real :: thermo_interval = 0.0 !< Interface refresh interval [T ~> s].
+  logical :: thermal_audit = .false. !< Observe legacy fluxes without modifying their application.
+  logical :: sensitivity_frazil_enabled = .false. !< Native FRAZIL switch [nondim].
+  logical :: sensitivity_support = .false. !< Restrict exchange; native gates unchanged.
+  real, pointer :: sens_support(:,:) => NULL() !< Full-cell overlap support [nondim].
+  real, pointer :: sens_potential(:,:,:) => NULL() !< Mass/heat/salt rates [R Z T-1, Q R Z T-1, R Z T-1].
+  real, pointer :: sens_integral(:,:,:) => NULL() !< Integrated mass/heat/salt [R Z, Q R Z, R Z].
+  real, pointer :: sens_gross(:,:,:) => NULL() !< Potential melting/freezing integrals [R Z].
+  real, pointer :: sens_heat_rate(:,:,:) => NULL() !< Basal/external/compensation heat [Q R Z T-1].
+  real, pointer :: sens_heat_integral(:,:,:) => NULL() !< Full-cell heat integrals [Q R Z].
+  character(len=32) :: frazil_region = 'all' !< Native or diagnostic frazil region.
+  real :: thermo_start_s = -1.0 !< External interval start [s].
+  real :: thermo_end_s = -1.0 !< External interval end [s].
+  real :: thermo_next_s = -1.0 !< Next interface refresh [s].
+  real :: thermo_elapsed = 0.0 !< Integrated flux duration [T ~> s].
+  real, pointer :: thermo_external(:,:,:) => NULL() !< Held pre-shelf forcing; mixed units by slot.
+  real, pointer :: thermo_int_mass(:,:) => NULL() !< Integrated signed basal water transfer [R Z ~> kg m-2].
+  real, pointer :: thermo_int_heat(:,:) => NULL() !< Integrated heat into ice [Q R Z ~> J m-2].
+  real, pointer :: thermo_int_salt(:,:) => NULL() !< Integrated salt into ocean [R Z ~> kg m-2].
+  real, pointer :: thermo_int_temp(:,:) => NULL() !< Integrated interface temperature [C T ~> degC s].
+  real, pointer :: thermo_gross_melt(:,:) => NULL() !< Integrated positive basal water flux [R Z ~> kg m-2].
+  real, pointer :: thermo_gross_freeze(:,:) => NULL() !< Integrated negative basal water flux magnitude [R Z ~> kg m-2].
+  real, pointer :: thermo_native_integrals(:,:,:) => NULL() !< Applied lprec, evap, vprec, heat and salt integrals.
+  real, pointer :: thermo_native_last(:,:,:) => NULL() !< Endpoint forcing held during accounting.
+  real, pointer :: thermo_frazil_before(:,:) => NULL() !< Native deficit before a dynamics step [Q R Z ~> J m-2].
+  real, pointer :: thermo_frazil_heat(:,:) => NULL() !< Net frazil heating during this exchange [Q R Z ~> J m-2].
+  real, pointer :: thermo_frazil_last(:,:) => NULL() !< Endpoint reservoir during accounting [Q R Z ~> J m-2].
+  integer :: thermo_unit = -1 !< Per-rank thermal ledger stream.
+  integer :: thermo_exchange_unit = -1 !< Per-cell complete-exchange ledger stream.
+  integer :: thermo_summary_unit = -1 !< Native-step integrated supercooling observations.
+  real :: thermo_supercool_time(2) = 0.0 !< Eligible/excluded volume-time since last post [m3 s].
+  real, pointer :: thermo_interface_water(:,:) => NULL() !< Interface-only flux before frazil [R Z T-1].
+  real, pointer :: thermo_int_interface(:,:) => NULL() !< Interface-only signed mass [R Z].
+  real, pointer :: thermo_int_uptake(:,:) => NULL() !< Frazil uptake mass, positive into shelf [R Z].
+  real, pointer :: thermo_gross_interface_melt(:,:) => NULL() !< Gross interface melting [R Z].
+  real, pointer :: thermo_gross_interface_freeze(:,:) => NULL() !< Gross interface freezing [R Z].
+  real, pointer :: thermo_uptake_rate(:,:) => NULL() !< Frazil uptake rate [R Z T-1].
+
+  logical :: coupled_load_active = .false. !< If true, the coupled GLC load supersedes file updates.
+  logical :: static_compensation_bug = .true. !< Compatibility with static-reference compensation.
+  type(pressure_displacement_reference), pointer :: displacement_reference => NULL()
+  type(verticalGrid_type), pointer :: reference_vertical_grid => NULL() !< Profile restart coordinate.
+  logical :: compensation_audit = .false. !< Default-off, read-only year-nine source ledger.
+  logical :: compensation_audit_previous_valid = .false.
+  logical :: compensation_audit_pending = .false. !< Emit one ledger after each coupled import.
+  real, allocatable, dimension(:,:) :: compensation_audit_previous_mass
+  real, allocatable, dimension(:,:) :: compensation_audit_previous_area
+  real, allocatable, dimension(:,:) :: compensation_audit_previous_melt_mask
   logical :: ustar_shelf_from_vel !< If true, use the surface velocities, and not the previous
                        !! values of the stresses to set ustar.
 
@@ -211,6 +283,7 @@ type, public :: ice_shelf_CS ; private
   !>@{ Diagnostic handles
   integer :: id_melt = -1, id_exch_vel_s = -1, id_exch_vel_t = -1, &
              id_tfreeze = -1, id_tfl_shelf = -1, &
+             id_native_eligible = -1, &
              id_thermal_driving = -1, id_haline_driving = -1, &
              id_u_ml = -1, id_v_ml = -1, id_sbdry = -1, &
              id_h_shelf = -1, id_dhdt_shelf = -1, id_h_mask = -1, id_frazil = -1, &
@@ -299,6 +372,8 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
     haline_driving !< (SSS - S_boundary) ice-ocean
                !! interface, positive for melting and negative for freezing [S ~> ppt].
                !! This is computed as part of the ISOMIP diagnostics.
+  real, dimension(SZDI_(CS%grid),SZDJ_(CS%grid)) :: native_eligible
+    !< Actual native three-/two-equation compute eligibility [nondim].
   real :: time_step !< Length of time over which these fluxes will be applied [T ~> s].
   real :: Itime_step !< Inverse of the length of time over which these fluxes will be applied [T-1 ~> s-1]
   real :: VK       !< Von Karman's constant [nondim]
@@ -382,6 +457,7 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
   time_step = time_step_in
   Itime_step = 1./time_step
 
+  native_eligible(:,:) = 0.0
   dh_adott(:,:) = 0.0 ; dh_bdott(:,:) = 0.0
 
   if (CS%active_shelf_dynamics) then
@@ -441,7 +517,8 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
   if (CS%override_shelf_movement) then
     CS%time_step = time_step
     ! update shelf mass
-    if (CS%mass_from_file) call update_shelf_mass(G, US, CS, ISS, Time)
+    if (CS%mass_from_file .and. (.not. CS%coupled_load_active)) &
+      call update_shelf_mass(G, US, CS, ISS, Time)
   endif
 
   if (CS%debug) then
@@ -513,6 +590,7 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
       if ((sfc_state%ocean_mass(i,j) > CS%col_mass_melt_threshold) .and. &
           (ISS%area_shelf_h(i,j) > 0.0) .and. CS%isthermo &
            .and. ISS%melt_mask(i,j)>0.0) then
+        native_eligible(i,j) = 1.0
 
         if (CS%threeeq) then
           !   Iteratively determine a self-consistent set of fluxes, with the ocean
@@ -831,6 +909,17 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
     enddo ! i-loop
   enddo ! j-loop
 
+  if (CS%sensitivity_support) then
+    if (.not.shelf_thermal_enabled(CS) .or. .not.associated(CS%sens_support)) &
+      call MOM_error(FATAL, 'Matched support requires six-hour thermal integration')
+    if (CS%data_override_melt .or. CS%sensitivity_frazil_enabled) &
+      call MOM_error(FATAL, 'Matched support currently requires interactive thermodynamics and frazil off')
+    if (allocated(sfc_state%frazil)) then
+      if (any(.not.ieee_is_finite(sfc_state%frazil(is:ie,js:je))) .or. &
+          any(sfc_state%frazil(is:ie,js:je) /= 0.0)) &
+        call MOM_error(FATAL, 'Matched support cannot consume a nonzero or nonfinite frazil reservoir')
+    endif
+  endif
   if (allocated(sfc_state%frazil)) then
     add_frazil = .true.
   else
@@ -885,9 +974,22 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
     ! mass flux [R Z L2 T-1 ~> kg s-1], part of ISOMIP diags.
     mass_flux(i,j) = ISS%water_flux(i,j) * ISS%area_shelf_h(i,j)
 
+    if (shelf_thermal_observed(CS)) then
+      CS%thermo_interface_water(i,j) = ISS%water_flux(i,j)
+      CS%thermo_uptake_rate(i,j) = 0.0
+    endif
     !Add frazil formation
-    if (add_frazil .and. (ISS%hmask(i,j) == 1 .or. ISS%hmask(i,j) == 2)) &
-      ISS%water_flux(i,j) = ISS%water_flux(i,j) - ISS%frazil(i,j) * I_dt_LHF
+    if (trim(CS%frazil_region) == 'full_floating_shelf') then
+      if (ISS%melt_mask(i,j) >= 1.0-1.e-12 .and. &
+          ISS%area_shelf_h(i,j)*G%IareaT(i,j) >= 1.0-1.e-12 .and. &
+          sfc_state%ocean_mass(i,j) > CS%col_mass_melt_threshold) then
+        CS%thermo_uptake_rate(i,j) = ISS%frazil(i,j)*I_dt_LHF
+        ISS%water_flux(i,j) = ISS%water_flux(i,j)-CS%thermo_uptake_rate(i,j)
+        ISS%frazil(i,j) = 0.0
+      endif
+    elseif (add_frazil .and. (ISS%hmask(i,j) == 1 .or. ISS%hmask(i,j) == 2)) then
+      ISS%water_flux(i,j) = ISS%water_flux(i,j)-ISS%frazil(i,j)*I_dt_LHF
+    endif
     fluxes%iceshelf_melt(i,j) = ISS%water_flux(i,j)
   enddo ; enddo ! i- and j-loops
 
@@ -951,10 +1053,22 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
     call IS_dynamics_post_data(time_step, Time, CS%dCS, ISS, G)
   endif
 
-  if (CS%shelf_mass_is_dynamic) &
+  if (CS%active_shelf_dynamics) &
     call write_ice_shelf_energy(CS%dCS, G, US, ISS%mass_shelf, ISS%area_shelf_h, Time, &
                                 time_step=real_to_time(time_step, unscale=US%T_to_s) )
 
+  if (shelf_thermal_enabled(CS)) then
+    CS%sens_potential(:,:,1) = ISS%water_flux(:,:)
+    CS%sens_potential(:,:,2) = -ISS%tflux_shelf(:,:)
+    CS%sens_potential(:,:,3) = ISS%salt_flux(:,:)
+    CS%sens_potential(:,:,4) = ISS%tflux_ocn(:,:)
+  endif
+  if (CS%sensitivity_support) then
+    ISS%water_flux(:,:) = ISS%water_flux(:,:)*CS%sens_support(:,:)
+    ISS%tflux_ocn(:,:) = ISS%tflux_ocn(:,:)*CS%sens_support(:,:)
+    ISS%tflux_shelf(:,:) = ISS%tflux_shelf(:,:)*CS%sens_support(:,:)
+    ISS%salt_flux(:,:) = ISS%salt_flux(:,:)*CS%sens_support(:,:)
+  endif
   if (CS%debug) call MOM_forcing_chksum("Before add shelf flux", fluxes, G, CS%US, haloshift=0)
 
   ! pass on the updated ice sheet geometry (for pressure on ocean) and thermodynamic data
@@ -967,6 +1081,7 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
   if (CS%id_shelf_sfc_mass_flux > 0) call post_data(CS%id_shelf_sfc_mass_flux, fluxes%shelf_sfc_mass_flux, CS%diag)
 
   if (CS%id_melt > 0) call post_data(CS%id_melt, fluxes%iceshelf_melt, CS%diag)
+  if (CS%id_native_eligible > 0) call post_data(CS%id_native_eligible, native_eligible, CS%diag)
   if (CS%id_thermal_driving > 0) call post_data(CS%id_thermal_driving, (sfc_state%sst-ISS%tfreeze), CS%diag)
   if (CS%id_Sbdry > 0) call post_data(CS%id_Sbdry, Sbdry, CS%diag)
   if (CS%id_haline_driving > 0) call post_data(CS%id_haline_driving, haline_driving, CS%diag)
@@ -986,7 +1101,9 @@ subroutine shelf_calc_flux(sfc_state_in, fluxes_in, Time, time_step_in, CS)
   call disable_averaging(CS%diag)
 
   !reset used frazil
-  if (add_frazil) ISS%frazil(:,:) = 0.0
+  if (trim(CS%frazil_region) /= 'full_floating_shelf') then
+    if (add_frazil) ISS%frazil(:,:) = 0.0
+  endif
 
   call cpu_clock_end(id_clock_shelf)
 
@@ -1022,6 +1139,12 @@ subroutine adjust_ice_sheet_frazil(sfc_state_in, fluxes_in, CS)
   integer :: i,j,is,ie,js,je
 
   G => CS%grid ; ISS => CS%ISS
+  ! The diagnostic shelf-only mode owns the native reservoir directly. Do not
+  ! duplicate it into ISS at initialization or export it to absent sea ice.
+  if (trim(CS%frazil_region) == 'full_floating_shelf') then
+    if (allocated(sfc_state_in%frazil)) sfc_state_in%frazil(:,:) = 0.0
+    return
+  endif
 
   if (CS%rotate_index) then
     allocate(sfc_state)
@@ -1342,6 +1465,14 @@ subroutine add_shelf_flux(G, US, CS, sfc_state, fluxes, time_step)
                           !! at at previous time (Time-dt)
   real, dimension(SZDI_(G),SZDJ_(G))  :: delta_draft !< change in ice shelf draft thickness [L ~> m]
                           !! since previous time (Time-dt)
+  real, dimension(SZDI_(G),SZDJ_(G)) :: audit_current, audit_static, audit_previous
+  real, dimension(SZDI_(G),SZDJ_(G)) :: audit_net_mass, audit_heat, audit_salt
+  real, dimension(SZDI_(G),SZDJ_(G)) :: audit_current_float, audit_previous_float, audit_wet, audit_sponge
+  real :: audit_current_kg, audit_static_kg, audit_previous_kg, audit_water_kg_s
+  real :: audit_vprec_kg_s, audit_net_mass_kg_s, audit_heat_w, audit_salt_kg_s
+  real :: audit_current_float_area, audit_previous_float_area, audit_wet_area, audit_sponge_area
+  real :: audit_shadow_delta_kg_s
+  logical :: audit_reference_valid
   type(ice_shelf_state), pointer :: ISS => NULL() !< A structure with elements that describe
                                           !! the ice-shelf state
 
@@ -1355,6 +1486,7 @@ subroutine add_shelf_flux(G, US, CS, sfc_state, fluxes, time_step)
     call MOM_error(FATAL,"add_shelf_flux: Incompatible ocean and ice shelf grids.")
 
   ISS => CS%ISS
+  audit_reference_valid = .false.
 
 
   call add_shelf_pressure(G, US, CS, fluxes)
@@ -1389,6 +1521,11 @@ subroutine add_shelf_flux(G, US, CS, sfc_state, fluxes, time_step)
     call MOM_forcing_chksum("Before adding shelf fluxes", fluxes, G, CS%US, haloshift=0)
   endif
 
+  if (shelf_thermal_enabled(CS)) then
+    CS%sens_heat_rate(:,:,:) = 0.0
+    if (associated(fluxes%sens)) CS%sens_heat_rate(:,:,2) = fluxes%sens(:,:)
+  endif
+
   do j=js,je ; do i=is,ie ; if (ISS%area_shelf_h(i,j) > 0.0) then
     ! Replace fluxes intercepted by the ice shelf with fluxes from the ice shelf
     frac_shelf = min(1.0, ISS%area_shelf_h(i,j) * G%IareaT(i,j))
@@ -1411,6 +1548,12 @@ subroutine add_shelf_flux(G, US, CS, sfc_state, fluxes, time_step)
       endif
     endif
 
+    if (shelf_thermal_enabled(CS)) then
+      if (associated(fluxes%sens)) then
+        CS%sens_heat_rate(i,j,1) = frac_shelf*ISS%tflux_ocn(i,j)
+        CS%sens_heat_rate(i,j,2) = frac_open*fluxes%sens(i,j)
+      endif
+    endif
     if (associated(fluxes%sens)) &
       fluxes%sens(i,j) = frac_shelf*ISS%tflux_ocn(i,j) + frac_open * fluxes%sens(i,j)
     ! The salt flux should be mostly from sea ice, so perhaps none should be intercepted and this should be changed.
@@ -1429,7 +1572,7 @@ subroutine add_shelf_flux(G, US, CS, sfc_state, fluxes, time_step)
   ! salt/heat fluxes so that the resultant surface buoyancy forcing is ~ 0.
   ! This is needed for some of the ISOMIP+ experiments.
 
-  if (CS%constant_sea_level) then
+  if (CS%constant_sea_level .and. CS%static_compensation_bug) then
     if (.not. associated(fluxes%salt_flux)) allocate(fluxes%salt_flux(ie,je))
     if (.not. associated(fluxes%vprec)) allocate(fluxes%vprec(ie,je))
     fluxes%salt_flux(:,:) = 0.0 ; fluxes%vprec(:,:) = 0.0
@@ -1445,6 +1588,7 @@ subroutine add_shelf_flux(G, US, CS, sfc_state, fluxes, time_step)
           last_hmask(i,j) = ISS%hmask(i,j) ; last_area_shelf_h(i,j) = ISS%area_shelf_h(i,j)
         enddo ; enddo
         call time_interp_external(CS%mass_handle, Time0, last_mass_shelf, scale=US%kg_m3_to_R*US%m_to_Z)
+        audit_reference_valid = .true.
         do j=js,je ; do i=is,ie
           last_h_shelf(i,j) = last_mass_shelf(i,j) / CS%density_ice
         enddo ; enddo
@@ -1524,6 +1668,80 @@ subroutine add_shelf_flux(G, US, CS, sfc_state, fluxes, time_step)
       endif
     enddo ; enddo
 
+    if (CS%compensation_audit .and. CS%compensation_audit_pending .and. audit_reference_valid) then
+      audit_current(:,:) = 0.0 ; audit_static(:,:) = 0.0 ; audit_previous(:,:) = 0.0
+      audit_current_float(:,:) = 0.0 ; audit_previous_float(:,:) = 0.0 ; audit_wet(:,:) = 0.0
+      audit_sponge(:,:) = 0.0
+      audit_heat(:,:) = 0.0 ; audit_salt(:,:) = 0.0 ; audit_net_mass(:,:) = 0.0
+      do j=js,je ; do i=is,ie
+        if (sfc_state%ocean_mass(i,j) > CS%min_ocean_mass_float) audit_wet(i,j) = 1.0
+        if ((audit_wet(i,j) > 0.0) .and. (ISS%area_shelf_h(i,j) > 0.0)) then
+          audit_current_float(i,j) = 1.0
+          audit_current(i,j) = ISS%mass_shelf(i,j)
+          audit_static(i,j) = last_mass_shelf(i,j)
+          if (CS%compensation_audit_previous_valid) &
+            audit_previous(i,j) = CS%compensation_audit_previous_mass(i,j)
+        endif
+        if (CS%compensation_audit_previous_valid) then
+          if (CS%compensation_audit_previous_melt_mask(i,j) > 0.0) audit_previous_float(i,j) = 1.0
+        endif
+        if (bal_frac(i,j) > 0.0) then
+          audit_sponge(i,j) = 1.0
+          audit_heat(i,j) = fluxes%sens(i,j)
+          audit_salt(i,j) = fluxes%salt_flux(i,j)
+        endif
+      enddo ; enddo
+      audit_current_kg = global_area_integral(audit_current, G, &
+                              unscale=US%RZ_to_kg_m2, area=ISS%area_shelf_h)
+      audit_static_kg = global_area_integral(audit_static, G, &
+                             unscale=US%RZ_to_kg_m2, area=ISS%area_shelf_h)
+      audit_previous_kg = 0.0
+      if (CS%compensation_audit_previous_valid) &
+        audit_previous_kg = global_area_integral(audit_previous, G, &
+                              unscale=US%RZ_to_kg_m2, area=CS%compensation_audit_previous_area)
+      audit_shadow_delta_kg_s = 0.0
+      if (CS%compensation_audit_previous_valid) &
+        audit_shadow_delta_kg_s = (audit_current_kg - audit_previous_kg) / (CS%time_step*US%T_to_s)
+      audit_water_kg_s = global_area_integral(ISS%water_flux, G, &
+                           unscale=US%RZ_T_to_kg_m2s, area=ISS%area_shelf_h)
+      audit_vprec_kg_s = global_area_integral(fluxes%vprec, G, unscale=US%RZ_T_to_kg_m2s)
+      call get_net_mass_forcing(fluxes, G, US, audit_net_mass(is:ie,js:je))
+      audit_net_mass_kg_s = global_area_integral(audit_net_mass, G, unscale=US%RZ_T_to_kg_m2s)
+      audit_heat_w = global_area_integral(audit_heat, G, unscale=US%QRZ_T_to_W_m2)
+      audit_salt_kg_s = global_area_integral(audit_salt, G, unscale=US%RZ_T_to_kg_m2s)
+      audit_current_float_area = global_area_integral(audit_current_float, G, &
+                                  area=ISS%area_shelf_h)
+      audit_previous_float_area = 0.0
+      if (CS%compensation_audit_previous_valid) &
+        audit_previous_float_area = global_area_integral(audit_previous_float, G, &
+                                      area=CS%compensation_audit_previous_area)
+      audit_wet_area = global_area_integral(audit_wet, G)
+      audit_sponge_area = global_area_integral(audit_sponge, G)
+      write(mesg,'(a,es23.15,a,es15.7,a,l1)') 'Y9COMP time_s=', time_to_real(CS%Time), &
+           ' dt_s=', CS%time_step*US%T_to_s, ' prev_valid=', CS%compensation_audit_previous_valid
+      call MOM_mesg(mesg)
+      write(mesg,'(a,es23.15,a,es23.15,a,es23.15)') 'Y9COMP current_kg=', audit_current_kg, &
+           ' static_kg=', audit_static_kg, ' previous_kg=', audit_previous_kg
+      call MOM_mesg(mesg)
+      write(mesg,'(a,es23.15,a,es23.15,a,es23.15)') 'Y9COMP delta_static_kg_s=', &
+           delta_mass_shelf*US%RZ_T_to_kg_m2s*US%L_to_m**2, &
+           ' delta_shadow_kg_s=', audit_shadow_delta_kg_s, ' melt_kg_s=', audit_water_kg_s
+      call MOM_mesg(mesg)
+      write(mesg,'(a,es23.15,a,es23.15,a,es23.15)') 'Y9COMP balance_area_m2=', balancing_area*US%L_to_m**2, &
+           ' balance_kg_m2_s=', balancing_flux*US%RZ_T_to_kg_m2s, ' vprec_kg_s=', audit_vprec_kg_s
+      call MOM_mesg(mesg)
+      write(mesg,'(a,es23.15,a,es23.15,a,es23.15)') 'Y9COMP net_mass_kg_s=', audit_net_mass_kg_s, &
+           ' sponge_heat_W=', audit_heat_w, ' sponge_salt_kg_s=', audit_salt_kg_s
+      call MOM_mesg(mesg)
+      write(mesg,'(a,es23.15,a,es23.15,a,es23.15)') 'Y9COMP wet_area_m2=', audit_wet_area, &
+           ' current_float_area_m2=', audit_current_float_area, &
+           ' previous_melt_eligible_area_m2=', audit_previous_float_area
+      call MOM_mesg(mesg)
+      write(mesg,'(a,es23.15)') 'Y9COMP applied_sponge_area_m2=', audit_sponge_area
+      call MOM_mesg(mesg)
+      CS%compensation_audit_pending = .false.
+    endif
+
     if (CS%debug) then
       write(mesg,*) 'Balancing flux (kg/(m^2 s)), dt = ', balancing_flux*US%RZ_T_to_kg_m2s, US%T_to_s*CS%time_step
       call MOM_mesg(mesg)
@@ -1537,11 +1755,14 @@ end subroutine add_shelf_flux
 
 !> Initializes shelf model data, parameters and diagnostics
 subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init, directory, forces_in, &
-                                fluxes_in, sfc_state_in, solo_ice_sheet_in, calve_ice_shelf_bergs)
+                                fluxes_in, sfc_state_in, solo_ice_sheet_in, calve_ice_shelf_bergs, &
+                                reference_vertical_grid, displacement_reference)
   type(param_file_type),        intent(in)    :: param_file !< A structure to parse for run-time parameters
   type(ocean_grid_type),        pointer       :: ocn_grid   !< The calling ocean model's horizontal grid structure
   type(time_type),              intent(inout) :: Time !< The clock that that will indicate the model time
   type(ice_shelf_CS),           pointer       :: CS   !< A pointer to the ice shelf control structure
+  type(verticalGrid_type), optional, pointer :: reference_vertical_grid !< Ocean profile coordinate.
+  type(pressure_displacement_reference), optional, pointer :: displacement_reference
   type(MOM_diag_ctrl),          pointer       :: diag !< This is a pointer to the MOM diag CS
                                                       !! which will be discarded
   type(time_type),              intent(in)    :: Time_init !< The time at initialization.
@@ -1572,7 +1793,9 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
                         ! to be floating when CONST_SEA_LEVEL = True [Z ~> m].
   real :: cdrag         ! The drag coefficient at the ice-ocean interface [nondim]
   real :: drag_bg_vel   ! A background velocity used in the quadratic drag [Z T-1 ~> m s-1]
-  logical :: new_sim, save_IC
+  logical :: new_sim, save_IC, enable_bugs
+  integer :: reference_layers
+
   !This include declares and sets the variable "version".
 # include "version_variable.h"
   character(len=200) :: IC_file, inputdir  ! Input file names or paths
@@ -1777,6 +2000,29 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
   call get_param(param_file, mdl, "CONST_SEA_LEVEL_MISOMIP", CS%constant_sea_level_misomip, &
                  "If true, constant_sea_level fluxes are applied only over "//&
                  "the surface sponge cells from the ISOMIP/MISOMIP configuration", default=.false.)
+  call get_param(param_file, mdl, "COMPENSATION_AUDIT", CS%compensation_audit, &
+                 "If true, record the native shelf-mass, meltwater, sponge, and applied-source ledger "//&
+                 "without changing the physical fluxes.", default=.false.)
+  call get_param(param_file, mdl, "ENABLE_BUGS_BY_DEFAULT", enable_bugs, &
+                 default=.true., do_not_log=.true.)
+  call get_param(param_file, mdl, "ICE_SHELF_STATIC_COMPENSATION_BUG", CS%static_compensation_bug, &
+                 "If true, recover repeated compensation against the static Ice0 shelf mass. "//&
+                 "If false, balance the final freshwater source and incremental pressure displacement.", &
+                 default=enable_bugs)
+  if (.not.CS%static_compensation_bug .and. CS%constant_sea_level) then
+    if (CS%rotate_index) call MOM_error(FATAL, 'Incremental compensation does not support index rotation')
+    if (.not.present(reference_vertical_grid)) &
+      call MOM_error(FATAL, 'Incremental compensation requires the ocean reference vertical grid')
+    CS%reference_vertical_grid => reference_vertical_grid
+    if (.not.associated(CS%reference_vertical_grid)) &
+      call MOM_error(FATAL, 'Incremental compensation reference vertical grid is absent')
+    call get_param(param_file, mdl, "NK", reference_layers, fail_if_missing=.true.)
+    if (.not.present(displacement_reference)) &
+      call MOM_error(FATAL, 'Incremental compensation requires a pre-trimming ocean reference')
+    CS%displacement_reference => displacement_reference
+    if (.not.associated(CS%displacement_reference)) &
+      call MOM_error(FATAL, 'Incremental compensation pre-trimming reference is absent')
+  endif
   call get_param(param_file, mdl, "MIN_OCEAN_FLOAT_THICK", dz_ocean_min_float, &
                  "The minimum ocean thickness above which the ice shelf is considered to be "//&
                  "floating when CONST_SEA_LEVEL = True.", &
@@ -2047,9 +2293,40 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
 
   endif
 
+  call get_param(param_file, mdl, 'COUPLED_SHELF_LOAD_EVOLUTION', CS%load_evolution, &
+      'Mechanical load evolution: step or lagged linear_received; basal flux cadence is unchanged.', default='step')
+  if (trim(CS%load_evolution) /= 'step' .and. trim(CS%load_evolution) /= 'linear_received') &
+    call MOM_error(FATAL, 'Unknown COUPLED_SHELF_LOAD_EVOLUTION')
+
+  call get_param(param_file, mdl, 'SENSITIVITY_COMMON_SUPPORT', CS%sensitivity_support, &
+       'Apply the distinct incoming ISSM melt-rule support to basal exchange.', default=.false.)
+  if (CS%sensitivity_support) then
+    call get_param(param_file, "MOM", "FRAZIL", CS%sensitivity_frazil_enabled, &
+        "Native frazil switch; matched support requires this to be false.", default=.false.)
+  endif
+  call get_param(param_file, mdl, 'SHELF_THERMAL_AUDIT', CS%thermal_audit, &
+      'Observe signed exchange transfers without changing legacy forcing or exports.', default=.false.)
+  call get_param(param_file, mdl, 'SHELF_THERMO_UPDATE_INTERVAL', CS%thermo_interval, &
+      'Interface flux refresh interval; zero preserves exchange-only fluxes.', &
+      units='s', default=0.0, scale=US%s_to_T)
+  call get_param(param_file, mdl, 'FRAZIL_APPLY_REGION', CS%frazil_region, &
+      'Frazil region: all (native default) or full_floating_shelf (isolated diagnostic).', default='all')
+  if (CS%thermo_interval < 0.0) &
+    call MOM_error(FATAL, 'MOM_ice_shelf: negative SHELF_THERMO_UPDATE_INTERVAL')
+  if (trim(CS%frazil_region) /= 'all' .and. trim(CS%frazil_region) /= 'full_floating_shelf') &
+    call MOM_error(FATAL, 'MOM_ice_shelf: invalid FRAZIL_APPLY_REGION')
+  if (shelf_thermal_observed(CS)) then
+    if (trim(CS%load_evolution) /= 'linear_received' .or. CS%rotate_index .or. &
+        CS%active_shelf_dynamics .or. (CS%override_shelf_movement .and. .not.CS%mass_from_file) .or. &
+        CS%static_compensation_bug) &
+      call MOM_error(FATAL, 'MOM_ice_shelf: thermal probe needs unrotated coupled linear load and compensation')
+  endif
+
   ! Set up the restarts.
 
   call restart_init(param_file, CS%restart_CSp, "Shelf.res")
+  call register_linear_shelf_load(CS, G, US)
+  call register_shelf_thermal(CS, G, US)
   call register_restart_field(ISS%mass_shelf, "shelf_mass", .true., CS%restart_CSp, &
                               "Ice shelf mass", "kg m-2", conversion=US%RZ_to_kg_m2)
   call register_restart_field(ISS%area_shelf_h, "shelf_area", .true., CS%restart_CSp, &
@@ -2058,6 +2335,48 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
                               "ice sheet/shelf thickness", "m", conversion=US%Z_to_m)
   call register_restart_field(ISS%melt_mask, "melt_mask", .false., CS%restart_CSp, &
                               "Mask that is >0 where ice-shelf melting is allowed", "none")
+  if (associated(CS%displacement_reference)) then
+    call register_restart_field(CS%displacement_reference%h0, "slc_h0", .true., &
+        CS%restart_CSp, "Incremental displacement reference: h0", "m", conversion=US%Z_to_m)
+    call register_restart_field(CS%displacement_reference%t0, "slc_t0", .true., &
+        CS%restart_CSp, "Incremental displacement reference: t0", "native")
+    call register_restart_field(CS%displacement_reference%s0, "slc_s0", .true., &
+        CS%restart_CSp, "Incremental displacement reference: s0", "native")
+    call register_restart_field(CS%displacement_reference%tt, "slc_tt", .true., &
+        CS%restart_CSp, "Incremental displacement reference: tt", "native")
+    call register_restart_field(CS%displacement_reference%tb, "slc_tb", .true., &
+        CS%restart_CSp, "Incremental displacement reference: tb", "native")
+    call register_restart_field(CS%displacement_reference%st, "slc_st", .true., &
+        CS%restart_CSp, "Incremental displacement reference: st", "native")
+    call register_restart_field(CS%displacement_reference%sb, "slc_sb", .true., &
+        CS%restart_CSp, "Incremental displacement reference: sb", "native")
+    call register_restart_field(CS%displacement_reference%previous, "slc_previous", .true., &
+        CS%restart_CSp, "Incremental displacement reference: previous", "m", conversion=US%Z_to_m)
+    call register_restart_field(CS%displacement_reference%captured, "slc_captured", .true., &
+        CS%restart_CSp, "Incremental displacement reference: captured", "native")
+    call register_restart_field(CS%displacement_reference%min_depth, "slc_min_depth", .true., &
+        CS%restart_CSp, "Incremental displacement reference: min_depth", "m", conversion=US%Z_to_m)
+    call register_restart_field(CS%displacement_reference%z_tolerance, "slc_z_tolerance", .true., &
+        CS%restart_CSp, "Incremental displacement reference: z_tolerance", "m", conversion=US%Z_to_m)
+    call register_restart_field(CS%displacement_reference%pressure_bugfix, "slc_pressure_bugfix", .true., &
+        CS%restart_CSp, "Incremental displacement reference: pressure_bugfix", "native")
+    call register_restart_field(CS%displacement_reference%start_s, "slc_start_s", .true., &
+        CS%restart_CSp, "Incremental displacement reference: start_s", "native")
+    call register_restart_field(CS%displacement_reference%end_s, "slc_end_s", .true., &
+        CS%restart_CSp, "Incremental displacement reference: end_s", "native")
+    call register_restart_field(CS%displacement_reference%interval_valid, "slc_interval_valid", .true., &
+        CS%restart_CSp, "Incremental displacement reference: interval_valid", "native")
+    call register_restart_field(CS%displacement_reference%geometry_rate, "slc_geometry_rate", .true., &
+        CS%restart_CSp, "Incremental displacement reference: geometry_rate", "native")
+    call register_restart_field(CS%displacement_reference%initial_volume, "slc_initial_volume", .true., &
+        CS%restart_CSp, "Incremental displacement reference: initial_volume", "native")
+    call register_restart_field(CS%displacement_reference%initial_displacement, "slc_initial_displacement", .true., &
+        CS%restart_CSp, "Incremental displacement reference: initial_displacement", "native")
+    call register_restart_field(CS%displacement_reference%applied_before, "slc_applied_before", .true., &
+        CS%restart_CSp, "Incremental displacement reference: applied_before", "native")
+    call register_restart_field(CS%displacement_reference%applied_volume, "slc_applied_volume", .true., &
+        CS%restart_CSp, "Incremental displacement reference: applied_volume", "native")
+  endif
   if (CS%calve_ice_shelf_bergs) then
     call register_restart_field(ISS%calving, "shelf_calving", .true., CS%restart_CSp, &
                                 "Calving flux from ice shelf into icebergs", "kg m-2", conversion=US%RZ_to_kg_m2)
@@ -2122,7 +2441,11 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
     ! This line calls a subroutine that reads the initial conditions from a restart file.
     call MOM_mesg("MOM_ice_shelf.F90, initialize_ice_shelf: Restoring ice shelf from file.")
    ! call restore_state(dirs%input_filename, dirs%restart_input_dir, Time, G, CS%restart_CSp)
-    call restore_state('Shelf.res.nc', dirs%restart_input_dir, Time, G, CS%restart_CSp)
+    call restore_state('Shelf.res', dirs%restart_input_dir, Time, G, CS%restart_CSp)
+    if (associated(CS%displacement_reference)) then
+      if (CS%displacement_reference%captured /= 1.0) &
+        call MOM_error(FATAL, 'Restart has an invalid immutable compensation reference')
+    endif
 
   endif ! .not. new_sim
 
@@ -2158,7 +2481,7 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
     ISS%water_flux(:,:) = 0.0
   endif
 
-  if (CS%shelf_mass_is_dynamic) &
+  if (CS%active_shelf_dynamics) &
     call initialize_ice_shelf_dyn(param_file, Time, ISS, CS%dCS, G, US, CS%diag, new_sim, CS%Cp_ice, &
     Time_init, directory, solo_ice_sheet_in)
 
@@ -2174,8 +2497,13 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
                           (LEN_TRIM(dirs%input_filename) == 1))) then
     showCallTree = callTree_showQuery()
     if (showCallTree) call callTree_waypoint("About to call save_restart (MOM_ice_shelf)")
+    if (associated(CS%reference_vertical_grid)) then
+      call save_restart(dirs%output_directory, CS%Time, CS%Grid_in, CS%restart_CSp, &
+                        filename=IC_file, write_ic=.true., GV=CS%reference_vertical_grid)
+    else
     call save_restart(dirs%output_directory, CS%Time, CS%Grid_in, CS%restart_CSp, &
                       filename=IC_file, write_ic=.true.)
+    endif
     if (showCallTree) call callTree_waypoint("Done with call to save_restart (MOM_ice_shelf)")
   endif
 
@@ -2198,6 +2526,8 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
   endif
   CS%id_melt = register_diag_field('ice_shelf_model', 'melt', CS%diag%axesT1, CS%Time, &
       'Ice Shelf Melt Rate', 'm yr-1', conversion=meltrate_conversion)
+  CS%id_native_eligible = register_diag_field('ice_shelf_model', 'native_thermo_eligible', &
+      CS%diag%axesT1, CS%Time, 'Native thermodynamic compute gate before matched support', '1')
   CS%id_thermal_driving = register_diag_field('ice_shelf_model', 'thermal_driving', CS%diag%axesT1, CS%Time, &
       'pot. temp. in the boundary layer minus freezing pot. temp. at the ice-ocean interface.', &
       'Celsius', conversion=US%C_to_degC)
@@ -2408,6 +2738,7 @@ subroutine initialize_ice_shelf(param_file, ocn_grid, Time, CS, diag, Time_init,
 
   if (present(forces_in)) call initialize_ice_shelf_forces(CS, ocn_grid, US, forces_in)
 
+  call initialize_linear_shelf_load(CS, G)
 end subroutine initialize_ice_shelf
 
 subroutine initialize_ice_shelf_fluxes(CS, ocn_grid, US, fluxes_in)
@@ -2651,11 +2982,12 @@ subroutine update_shelf_mass(G, US, CS, ISS, Time)
   endif
 
   call time_interp_external(CS%mass_handle, Time, tmp2d, scale=US%kg_m3_to_R*US%m_to_Z)
-  call rotate_array(tmp2d, CS%turns, ISS%mass_shelf)
+  call rotate_array(tmp2d, CS%turns, ISS%mass_shelf(is:ie,js:je))
   deallocate(tmp2d)
 
   do j=js,je ; do i=is,ie
     ISS%area_shelf_h(i,j) = 0.0
+    ISS%h_shelf(i,j) = 0.0
     ISS%hmask(i,j) = 0.
     if (ISS%mass_shelf(i,j) > 0.0) then
       ISS%area_shelf_h(i,j) = G%areaT(i,j)
@@ -2679,15 +3011,215 @@ subroutine update_shelf_mass(G, US, CS, ISS, Time)
 
 end subroutine update_shelf_mass
 
+!> Replaces the prescribed file load with geometry supplied by a coupled land-ice component.
+!! This updates the same shelf state used by the standard prescribed-movement pathway.  The
+!! horizontal ocean grid and wet mask are not changed.
+subroutine update_coupled_shelf_load(CS, G, US, thickness_m, load_fraction, melt_eligibility, &
+                                     is, ie, js, je, startup_tolerance_kg_m2, &
+                                     allow_restart_load_transition, fluxes, flux_tmp)
+  type(ice_shelf_CS), pointer, intent(inout) :: CS !< Ice-shelf control structure.
+  type(ocean_grid_type), intent(in) :: G !< Fixed ocean grid.
+  type(unit_scale_type), intent(in) :: US !< Dimensional unit scaling structure.
+  integer, intent(in) :: is, ie, js, je !< Bounds of the supplied computational-domain fields.
+  real(real64), intent(in) :: thickness_m(is:ie,js:je) !< Ice thickness [m].
+  real(real64), intent(in) :: load_fraction(is:ie,js:je) !< Cell fraction carrying mechanical load [nondim].
+  real(real64), intent(in) :: melt_eligibility(is:ie,js:je) !< Floating-ice melt eligibility [nondim].
+  real(real64), intent(in) :: startup_tolerance_kg_m2 !< Allowed initial load mismatch [kg m-2].
+  logical, intent(in) :: allow_restart_load_transition !< Permit the expected first continuation-load transition.
+  type(forcing), intent(inout), optional :: fluxes !< Primary ocean surface flux structure.
+  type(forcing), intent(inout), optional :: flux_tmp !< Temporary ocean surface flux structure.
+
+  ! Local variables
+  character(len=320) :: message
+  integer :: i, j
+  real :: fraction !< Mechanical load fraction in the current cell [nondim].
+  real :: melt_fraction !< Floating melt eligibility in the current cell [nondim].
+  real :: old_cell_mean_mass !< Existing area-mean shelf load [R Z ~> kg m-2].
+  real :: new_cell_mean_mass !< Imported area-mean shelf load [R Z ~> kg m-2].
+  real :: new_mass_shelf !< Imported mass per ice-covered area [R Z ~> kg m-2].
+  real(real64) :: max_startup_difference !< Maximum initial load mismatch [kg m-2].
+
+  if (.not. associated(CS)) call MOM_error(FATAL, &
+       "MOM_ice_shelf.F90, update_coupled_shelf_load: ice-shelf control is not associated.")
+  if (.not. associated(CS%ISS)) call MOM_error(FATAL, &
+       "MOM_ice_shelf.F90, update_coupled_shelf_load: ice-shelf state is not associated.")
+  if ((is /= G%isc) .or. (ie /= G%iec) .or. (js /= G%jsc) .or. (je /= G%jec)) &
+    call MOM_error(FATAL, "MOM_ice_shelf.F90, update_coupled_shelf_load: field bounds do not match the ocean grid.")
+
+  if (.not. CS%coupled_load_active) then
+    max_startup_difference = 0.0_real64
+    do j=js,je ; do i=is,ie
+      old_cell_mean_mass = 0.0
+      if (G%areaT(i,j) > 0.0) &
+        old_cell_mean_mass = CS%ISS%mass_shelf(i,j) * CS%ISS%area_shelf_h(i,j) * G%IareaT(i,j)
+      new_mass_shelf = real(thickness_m(i,j), kind(new_mass_shelf)) * US%m_to_Z * CS%density_ice
+      new_cell_mean_mass = real(load_fraction(i,j), kind(new_cell_mean_mass)) * new_mass_shelf
+      max_startup_difference = max(max_startup_difference, &
+           real(abs(new_cell_mean_mass - old_cell_mean_mass) * US%RZ_to_kg_m2, real64))
+    enddo ; enddo
+    call max_across_PEs(max_startup_difference)
+    if (max_startup_difference > startup_tolerance_kg_m2) then
+      write(message,'(a,es14.6,a,es14.6,a)') &
+        "MOM_ice_shelf.F90, update_coupled_shelf_load: initial coupled/offline load mismatch ", &
+        max_startup_difference, " kg m-2 exceeds tolerance ", startup_tolerance_kg_m2, " kg m-2."
+      if (allow_restart_load_transition) then
+        call MOM_error(WARNING, trim(message)//" Accepted as the first continuation-load transition.")
+      else
+        call MOM_error(FATAL, trim(message))
+      endif
+    endif
+  endif
+
+  if (CS%compensation_audit) then
+    if (.not. allocated(CS%compensation_audit_previous_mass)) then
+      allocate(CS%compensation_audit_previous_mass(G%isd:G%ied,G%jsd:G%jed))
+      allocate(CS%compensation_audit_previous_area(G%isd:G%ied,G%jsd:G%jed))
+      allocate(CS%compensation_audit_previous_melt_mask(G%isd:G%ied,G%jsd:G%jed))
+    endif
+    CS%compensation_audit_previous_mass(:,:) = CS%ISS%mass_shelf(:,:)
+    CS%compensation_audit_previous_area(:,:) = CS%ISS%area_shelf_h(:,:)
+    CS%compensation_audit_previous_melt_mask(:,:) = CS%ISS%melt_mask(:,:)
+    CS%compensation_audit_previous_valid = .true.
+    CS%compensation_audit_pending = .true.
+  endif
+
+  do j=js,je ; do i=is,ie
+    if (.not. ieee_is_finite(thickness_m(i,j)) .or. &
+        .not. ieee_is_finite(load_fraction(i,j)) .or. &
+        .not. ieee_is_finite(melt_eligibility(i,j))) &
+      call MOM_error(FATAL, &
+        "MOM_ice_shelf.F90, update_coupled_shelf_load: non-finite coupled load input.")
+
+    fraction = real(load_fraction(i,j), kind(fraction))
+    melt_fraction = real(melt_eligibility(i,j), kind(melt_fraction))
+    if ((thickness_m(i,j) < 0.0_real64) .or. (fraction < 0.0) .or. (fraction > 1.0) .or. &
+        (melt_fraction < 0.0) .or. (melt_fraction > 1.0) .or. (melt_fraction > fraction)) &
+      call MOM_error(FATAL, &
+        "MOM_ice_shelf.F90, update_coupled_shelf_load: invalid thickness/load/melt fractions.")
+
+    CS%ISS%mass_shelf(i,j) = 0.0
+    CS%ISS%area_shelf_h(i,j) = 0.0
+    CS%ISS%h_shelf(i,j) = 0.0
+    CS%ISS%hmask(i,j) = 0.0
+    CS%ISS%melt_mask(i,j) = 0.0
+    if ((fraction > 0.0) .and. (thickness_m(i,j) > 0.0_real64)) then
+      CS%ISS%mass_shelf(i,j) = real(thickness_m(i,j), kind(CS%ISS%mass_shelf)) * &
+                               US%m_to_Z * CS%density_ice
+      CS%ISS%area_shelf_h(i,j) = fraction * G%areaT(i,j)
+      CS%ISS%h_shelf(i,j) = CS%ISS%mass_shelf(i,j) / CS%density_ice
+      if (fraction == 1.0) then
+        CS%ISS%hmask(i,j) = 1.0
+      else
+        CS%ISS%hmask(i,j) = 2.0
+      endif
+      CS%ISS%melt_mask(i,j) = melt_fraction
+    endif
+
+    if (present(fluxes)) then
+      if (associated(fluxes%frac_shelf_h)) fluxes%frac_shelf_h(i,j) = fraction
+    endif
+    if (present(flux_tmp)) then
+      if (associated(flux_tmp%frac_shelf_h)) flux_tmp%frac_shelf_h(i,j) = fraction
+    endif
+  enddo ; enddo
+
+  call pass_var(CS%ISS%area_shelf_h, G%domain, complete=.false.)
+  call pass_var(CS%ISS%h_shelf, G%domain, complete=.false.)
+  call pass_var(CS%ISS%hmask, G%domain, complete=.false.)
+  call pass_var(CS%ISS%melt_mask, G%domain, complete=.false.)
+  call pass_var(CS%ISS%mass_shelf, G%domain, complete=.true.)
+  if (present(fluxes)) then
+    if (associated(fluxes%frac_shelf_h)) call pass_var(fluxes%frac_shelf_h, G%domain, complete=.false.)
+  endif
+  if (present(flux_tmp)) then
+    if (associated(flux_tmp%frac_shelf_h)) call pass_var(flux_tmp%frac_shelf_h, G%domain, complete=.false.)
+  endif
+  CS%coupled_load_active = .true.
+end subroutine update_coupled_shelf_load
+
+!> Returns floating-only basal exchange fields for coupling to a land-ice component.
+subroutine query_ice_shelf_thermodynamic_forcing(CS, G, US, is, ie, js, je, &
+                                                 basal_mass_flux, basal_heat_flux, &
+                                                 basal_salt_flux, interface_temperature, &
+                                                 active_cells)
+  type(ice_shelf_CS), pointer, intent(in) :: CS !< Ice-shelf control structure.
+  type(ocean_grid_type), intent(in) :: G !< Ocean grid.
+  type(unit_scale_type), intent(in) :: US !< Dimensional unit scaling structure.
+  integer, intent(in) :: is, ie, js, je !< Computational-domain bounds.
+  real(real64), intent(out) :: basal_mass_flux(is:ie,js:je) !< Signed ice-loss flux [kg m-2 s-1].
+  real(real64), intent(out) :: basal_heat_flux(is:ie,js:je) !< Heat flux positive into ice [W m-2].
+  real(real64), intent(out) :: basal_salt_flux(is:ie,js:je) !< Salt flux positive into ocean [kg m-2 s-1].
+  real(real64), intent(out) :: interface_temperature(is:ie,js:je) !< Interface temperature [degC].
+  integer, intent(out), optional :: active_cells !< Number of locally active floating cells.
+
+  ! Local variables
+  integer :: active_cells_local
+  integer :: i, j
+
+  basal_mass_flux(:,:) = 0.0_real64
+  basal_heat_flux(:,:) = 0.0_real64
+  basal_salt_flux(:,:) = 0.0_real64
+  interface_temperature(:,:) = 0.0_real64
+  active_cells_local = 0
+
+  if (.not. associated(CS)) then
+    if (present(active_cells)) active_cells = active_cells_local
+    return
+  endif
+  if (.not. associated(CS%ISS)) then
+    if (present(active_cells)) active_cells = active_cells_local
+    return
+  endif
+
+  do j=js,je ; do i=is,ie
+    if (G%areaT(i,j) <= 0.0) cycle
+    if (CS%ISS%area_shelf_h(i,j) <= 0.0) cycle
+    if (CS%ISS%melt_mask(i,j) <= 0.0) cycle
+
+    active_cells_local = active_cells_local + 1
+    if (shelf_thermal_enabled(CS) .and. CS%thermo_elapsed > 0.0) then
+      if (CS%sensitivity_support) then
+        basal_mass_flux(i,j) = real(CS%sens_integral(i,j,1)/CS%thermo_elapsed*US%RZ_T_to_kg_m2s,real64)
+        basal_heat_flux(i,j) = real(CS%sens_integral(i,j,2)/CS%thermo_elapsed*US%QRZ_T_to_W_m2,real64)
+        basal_salt_flux(i,j) = real(CS%sens_integral(i,j,3)/CS%thermo_elapsed*US%RZ_T_to_kg_m2s,real64)
+        interface_temperature(i,j) = real(CS%thermo_int_temp(i,j)/CS%thermo_elapsed*US%C_to_degC,real64)
+        cycle
+      endif
+      basal_mass_flux(i,j) = real(CS%thermo_int_mass(i,j)/CS%thermo_elapsed * US%RZ_T_to_kg_m2s, real64)
+      basal_heat_flux(i,j) = real(CS%thermo_int_heat(i,j)/CS%thermo_elapsed * US%QRZ_T_to_W_m2, real64)
+      basal_salt_flux(i,j) = real(CS%thermo_int_salt(i,j)/CS%thermo_elapsed * US%RZ_T_to_kg_m2s, real64)
+      interface_temperature(i,j) = real(CS%thermo_int_temp(i,j)/CS%thermo_elapsed * US%C_to_degC, real64)
+      cycle
+    endif
+    basal_mass_flux(i,j) = real(CS%ISS%water_flux(i,j) * US%RZ_T_to_kg_m2s, real64)
+    basal_heat_flux(i,j) = real(-CS%ISS%tflux_shelf(i,j) * US%QRZ_T_to_W_m2, real64)
+    basal_salt_flux(i,j) = real(CS%ISS%salt_flux(i,j) * US%RZ_T_to_kg_m2s, real64)
+    interface_temperature(i,j) = real(CS%ISS%tfreeze(i,j) * US%C_to_degC, real64)
+
+    if (.not. ieee_is_finite(basal_mass_flux(i,j)) .or. &
+        .not. ieee_is_finite(basal_heat_flux(i,j)) .or. &
+        .not. ieee_is_finite(basal_salt_flux(i,j)) .or. &
+        .not. ieee_is_finite(interface_temperature(i,j))) &
+      call MOM_error(FATAL, &
+        "MOM_ice_shelf.F90, query_ice_shelf_thermodynamic_forcing: invalid floating-shelf export.")
+  enddo ; enddo
+
+  if (present(active_cells)) active_cells = active_cells_local
+end subroutine query_ice_shelf_thermodynamic_forcing
+
 !> Save the ice shelf restart file
-subroutine ice_shelf_query(CS, G, frac_shelf_h, mass_shelf, data_override_shelf_fluxes, data_override_melt)
+subroutine ice_shelf_query(CS, G, frac_shelf_h, mass_shelf, density_ice, &
+                           data_override_shelf_fluxes, data_override_melt, displacement_reference)
   type(ice_shelf_CS),         pointer    :: CS !< ice shelf control structure
   type(ocean_grid_type), intent(in)      :: G  !< A pointer to an ocean grid control structure.
   real, optional, dimension(SZI_(G),SZJ_(G)), intent(out)  :: frac_shelf_h !< Ice shelf area fraction [nondim].
   real, optional, dimension(SZI_(G),SZJ_(G)), intent(out)  :: mass_shelf !< Ice shelf mass [R Z ~> kg m-2]
+  real, optional, intent(out) :: density_ice !< Configured density of shelf ice [R ~> kg m-3].
   logical, optional                      :: data_override_shelf_fluxes !< If true, shelf fluxes can be written using
                                                !! the data_override capability (only for MOSAIC grids)
   logical, optional                      :: data_override_melt !< If true, basal melt overridden
+  type(pressure_displacement_reference), optional, pointer :: displacement_reference
+
 
   integer :: i, j
 
@@ -2704,6 +3236,9 @@ subroutine ice_shelf_query(CS, G, frac_shelf_h, mass_shelf, data_override_shelf_
       if (G%areaT(i,j)>0.) mass_shelf(i,j) = CS%ISS%mass_shelf(i,j)
     enddo ; enddo
   endif
+
+  if (present(displacement_reference)) displacement_reference => CS%displacement_reference
+  if (present(density_ice)) density_ice = CS%density_ice
 
   if (present(data_override_shelf_fluxes)) then
     data_override_shelf_fluxes=.false.
@@ -2736,7 +3271,19 @@ subroutine ice_shelf_save_restart(CS, Time, directory, time_stamped, filename_su
   if (present(directory)) then ; restart_dir = directory
   else ; restart_dir = CS%restart_output_dir ; endif
 
+  if (associated(CS%displacement_reference)) then
+    if (CS%displacement_reference%interval_valid > 0.0) then
+      CS%displacement_reference%applied_volume = CS%displacement_reference%applied_before + &
+          (CS%displacement_reference%geometry_rate/CS%Rho_ocn) * &
+          (max(0.0, min(time_to_real(Time), CS%displacement_reference%end_s) - &
+           CS%displacement_reference%start_s)*CS%US%s_to_T)
+    endif
+  endif
+  if (associated(CS%reference_vertical_grid)) then
+    call save_restart(restart_dir, Time, CS%grid_in, CS%restart_CSp, time_stamped, GV=CS%reference_vertical_grid)
+  else
   call save_restart(restart_dir, Time, CS%grid_in, CS%restart_CSp, time_stamped)
+  endif
 
 end subroutine ice_shelf_save_restart
 
@@ -2751,6 +3298,7 @@ subroutine ice_shelf_end(CS)
   if (CS%active_shelf_dynamics) call ice_shelf_dyn_end(CS%dCS)
 
   call MOM_IS_diag_mediator_end(CS%diag)
+  call end_shelf_thermal(CS)
   deallocate(CS)
 
 end subroutine ice_shelf_end
@@ -3081,6 +3629,13 @@ subroutine process_and_post_scalar_data(CS, vaf0, vaf0_A, vaf0_G, Itime_step, dh
   endif
 end subroutine process_and_post_scalar_data
 
+!> Report whether the private source-ledger instrumentation is enabled.
+logical function ice_shelf_compensation_audit_enabled(CS)
+  type(ice_shelf_CS), pointer, intent(in) :: CS !< Ice shelf control structure.
+  ice_shelf_compensation_audit_enabled = .false.
+  if (associated(CS)) ice_shelf_compensation_audit_enabled = CS%compensation_audit
+end function ice_shelf_compensation_audit_enabled
+
 !> \namespace mom_ice_shelf
 !!
 !! \section section_ICE_SHELF
@@ -3135,5 +3690,919 @@ end subroutine process_and_post_scalar_data
 !!
 !! Holland, David M., and Adrian Jenkins. Modeling thermodynamic ice-ocean interactions at the base of an ice shelf.
 !! Journal of Physical Oceanography 29.8 (1999): 1787-1800.
+
+
+!> Balance the final non-compensation freshwater source and one geometry increment per exchange.
+!! This is a far-field flux operator. It never trims prognostic h or changes melt eligibility.
+subroutine apply_incremental_compensation(CS, G, GV, US, forces, fluxes, Time, interval)
+  type(ice_shelf_CS), pointer :: CS !< Shelf control and persisted reference.
+  type(ocean_grid_type), intent(in) :: G !< Ocean grid.
+  type(verticalGrid_type), intent(in) :: GV !< Boussinesq vertical coordinate.
+  type(unit_scale_type), intent(in) :: US !< Unit conversions.
+  type(thermo_var_ptrs) :: tv !< Supplies the identically configured shelf EOS to scratch trimming.
+  type(mech_forcing), intent(inout) :: forces !< Final assembled mass and pressure forcing.
+  type(forcing), intent(inout) :: fluxes !< Fluxes to which compensation is added.
+  type(time_type), intent(in) :: Time !< Start of the interval actually advanced.
+  real, intent(in) :: interval !< Duration actually advanced [T].
+  type(pressure_displacement_reference), pointer :: ref
+  real :: displaced(SZI_(G),SZJ_(G)), fraction(SZI_(G),SZJ_(G)) !< Depth [Z] and eligible fraction.
+  real :: now_s, duration_s, change, current_volume, balancing_area, other_source, correction
+  real :: total_source, requested_source, cell_flux, residual, arithmetic_limit
+  real :: target_volume !< Target ocean volume.
+  character(len=1024) :: message
+  integer :: i, j
+
+  if (.not.associated(CS)) return
+  if (CS%static_compensation_bug .or. .not.CS%constant_sea_level) return
+  ref => CS%displacement_reference
+  tv%eqn_of_state => CS%eqn_of_state
+  if (.not.associated(forces%p_surf) .or. .not.associated(forces%net_mass_src)) &
+    call MOM_error(FATAL, 'Incremental compensation requires final pressure and freshwater forcing')
+  if (interval <= 0.0) call MOM_error(FATAL, 'Nonpositive incremental compensation interval')
+  call pressure_displacement_depth(ref, G, GV, US, tv, forces%p_surf, displaced)
+  now_s = time_to_real(Time)
+  duration_s = interval*US%T_to_s
+  if (ref%interval_valid == 0.0 .or. now_s >= ref%end_s) then
+    if (ref%interval_valid > 0.0) then
+      if (abs(now_s-ref%end_s) > 0.5) &
+        call MOM_error(FATAL, 'Skipped compensation exchange interval')
+      ref%applied_before = ref%applied_before + &
+          (ref%geometry_rate/CS%Rho_ocn)*((ref%end_s-ref%start_s)*US%s_to_T)
+    endif
+    do j=G%jsc,G%jec ; do i=G%isc,G%iec
+      fraction(i,j) = displaced(i,j)-ref%previous(i,j)
+    enddo ; enddo
+    change = global_area_integral(fraction, G)
+    ref%geometry_rate = -CS%Rho_ocn*change/interval
+    ref%previous(:,:) = displaced(:,:)
+    ref%start_s = now_s ; ref%end_s = now_s+duration_s ; ref%interval_valid = 1.0
+  else
+    ! A mid-interval restart must retain the active rate, with exactly the same accepted load.
+    if (now_s < ref%start_s .or. now_s+duration_s > ref%end_s+0.5) &
+      call MOM_error(FATAL, 'Restart forcing interval crosses an outstanding compensation exchange')
+    residual = 0.0
+    do j=G%jsc,G%jec ; do i=G%isc,G%iec
+      residual = max(residual, abs(displaced(i,j)-ref%previous(i,j))/ &
+          max(1.0*US%m_to_Z, abs(displaced(i,j)), abs(ref%previous(i,j))))
+    enddo ; enddo
+    call max_across_PEs(residual)
+    if (residual > 128.0*epsilon(residual)) &
+      call MOM_error(FATAL, 'A duplicate compensation exchange changed its accepted displacement')
+  endif
+
+  other_source = global_area_integral(forces%net_mass_src, G)
+  requested_source = ref%geometry_rate-other_source
+  fraction(:,:) = 0.0
+  do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    if (G%mask2dT(i,j) <= 0.0) cycle
+    if (CS%constant_sea_level_misomip .and. G%geoLonT(i,j) < 790.0) cycle
+    fraction(i,j) = max(0.0, 1.0-CS%ISS%area_shelf_h(i,j)*G%IareaT(i,j))
+  enddo ; enddo
+  balancing_area = global_area_integral(fraction, G)
+  correction = 0.0
+  if (balancing_area <= 0.0) then
+    if (requested_source /= 0.0) call MOM_error(FATAL, 'Nonzero compensation has no eligible sponge area')
+  else
+    correction = requested_source/balancing_area
+  endif
+  if (.not.associated(fluxes%vprec)) allocate(fluxes%vprec(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  if (.not.associated(fluxes%salt_flux)) allocate(fluxes%salt_flux(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  if (.not.associated(fluxes%sens)) allocate(fluxes%sens(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    cell_flux = correction*fraction(i,j)
+    if (shelf_thermal_enabled(CS)) &
+      CS%sens_heat_rate(i,j,3) = cell_flux*CS%Cp*CS%T0
+    fluxes%vprec(i,j) = fluxes%vprec(i,j)+cell_flux
+    fluxes%sens(i,j) = fluxes%sens(i,j)+cell_flux*CS%Cp*CS%T0
+    fluxes%salt_flux(i,j) = fluxes%salt_flux(i,j)+cell_flux*CS%S0*1.0e-3*US%S_to_ppt
+  enddo ; enddo
+  call set_net_mass_forcing(fluxes, forces, G, US)
+  total_source = global_area_integral(forces%net_mass_src, G)
+  residual = total_source-ref%geometry_rate
+  arithmetic_limit = 256.0*epsilon(residual)* &
+      max(1.0, abs(other_source)+abs(requested_source)+abs(ref%geometry_rate))
+  if (.not.ieee_is_finite(total_source) .or. abs(residual) > arithmetic_limit) &
+    call MOM_error(FATAL, 'Incremental compensation final applied mass source does not close')
+  current_volume = global_area_integral(displaced, G)
+  target_volume = ref%initial_volume-(current_volume-ref%initial_displacement)
+  write(message,'(a,es23.15,a,es15.7,a,es23.15,a,es23.15)') &
+      'SLCOMP time_s=', now_s, ' dt_s=', duration_s, &
+      ' displacement_m3=', current_volume*US%Z_to_m*US%L_to_m**2, &
+      ' target_volume_m3=', target_volume*US%Z_to_m*US%L_to_m**2
+  call MOM_mesg(message)
+  write(message,'(a,es23.15,a,es23.15,a,es23.15,a,es23.15)') &
+      'SLCOMP other_kg_s=', other_source*US%RZ_T_to_kg_m2s*US%L_to_m**2, &
+      ' geometry_kg_s=', ref%geometry_rate*US%RZ_T_to_kg_m2s*US%L_to_m**2, &
+      ' compensation_kg_s=', requested_source*US%RZ_T_to_kg_m2s*US%L_to_m**2, &
+      ' final_kg_s=', total_source*US%RZ_T_to_kg_m2s*US%L_to_m**2
+  call MOM_mesg(message)
+end subroutine apply_incremental_compensation
+
+! Private mechanical-load ramp. All mass/pressure fields use MOM internal units.
+logical function linear_shelf_load_enabled(CS) result(enabled)
+  type(ice_shelf_CS), pointer :: CS
+  enabled = .false.
+  if (associated(CS)) enabled = trim(CS%load_evolution) == 'linear_received'
+end function linear_shelf_load_enabled
+
+subroutine register_linear_shelf_load(CS, G, US)
+  type(ice_shelf_CS), pointer :: CS
+  type(ocean_grid_type), intent(in) :: G
+  type(unit_scale_type), intent(in) :: US
+  if (.not.linear_shelf_load_enabled(CS)) return
+  allocate(CS%ramp_from(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%ramp_to(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%ramp_applied(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%ramp_received(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%ramp_base_p(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%ramp_base_p_full(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%ramp_base_fp(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%ramp_base_fp_full(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%ramp_base_vprec(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%ramp_base_sens(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%ramp_base_salt(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%ramp_int_vprec(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%ramp_int_sens(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%ramp_int_salt(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%ramp_last_vprec(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%ramp_last_sens(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%ramp_last_salt(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  ! Optional fields permit a first intervention from a sealed legacy restart.
+  call register_restart_field(CS%ramp_ready, 'load_ramp_ready', .false., CS%restart_CSp, &
+      'Mechanical ramp state initialized', 'none')
+  call register_restart_field(CS%ramp_start_s, 'load_ramp_start_s', .false., CS%restart_CSp, &
+      'Mechanical ramp start on reference clock', 's')
+  call register_restart_field(CS%ramp_end_s, 'load_ramp_end_s', .false., CS%restart_CSp, &
+      'Mechanical ramp end on reference clock', 's')
+  call register_restart_field(CS%ramp_applied_s, 'load_ramp_applied_s', .false., CS%restart_CSp, &
+      'Mechanical ramp last applied time', 's')
+  call register_restart_field(CS%ramp_from, 'load_ramp_from', .false., CS%restart_CSp, &
+      'Mechanical ramp starting full-cell mass', 'kg m-2', conversion=US%RZ_to_kg_m2)
+  call register_restart_field(CS%ramp_to, 'load_ramp_to', .false., CS%restart_CSp, &
+      'Mechanical ramp target full-cell mass', 'kg m-2', conversion=US%RZ_to_kg_m2)
+  call register_restart_field(CS%ramp_applied, 'load_ramp_applied', .false., CS%restart_CSp, &
+      'Mechanical ramp applied full-cell mass', 'kg m-2', conversion=US%RZ_to_kg_m2)
+end subroutine register_linear_shelf_load
+
+subroutine initialize_linear_shelf_load(CS, G)
+  type(ice_shelf_CS), pointer :: CS
+  type(ocean_grid_type), intent(in) :: G
+  integer :: i, j
+  if (.not.linear_shelf_load_enabled(CS)) return
+  if (CS%ramp_ready == 0.0) then
+    do j=G%jsc,G%jec ; do i=G%isc,G%iec
+      CS%ramp_applied(i,j) = CS%ISS%mass_shelf(i,j)*CS%ISS%area_shelf_h(i,j)*G%IareaT(i,j)
+    enddo ; enddo
+    call pass_var(CS%ramp_applied, G%domain)
+    CS%ramp_from = CS%ramp_applied ; CS%ramp_to = CS%ramp_applied
+    CS%ramp_start_s = -1.0 ; CS%ramp_end_s = -1.0 ; CS%ramp_applied_s = -1.0
+    CS%ramp_ready = 1.0
+  elseif (CS%ramp_ready /= 1.0 .or. any(.not.ieee_is_finite(CS%ramp_applied)) .or. &
+          any(.not.ieee_is_finite(CS%ramp_from)) .or. any(.not.ieee_is_finite(CS%ramp_to))) then
+    call MOM_error(FATAL, 'Invalid restored mechanical shelf-load ramp')
+  endif
+  ! Restart reads populate computational cells; the pressure interpolation
+  ! also needs neighboring loads in every MPI halo after a continuation.
+  call pass_var(CS%ramp_from, G%domain, complete=.false.)
+  call pass_var(CS%ramp_to, G%domain, complete=.false.)
+  call pass_var(CS%ramp_applied, G%domain, complete=.true.)
+end subroutine initialize_linear_shelf_load
+
+subroutine prepare_linear_shelf_load(CS, G, US, forces, fluxes, Time, interval)
+  type(ice_shelf_CS), pointer :: CS
+  type(ocean_grid_type), intent(in) :: G
+  type(unit_scale_type), intent(in) :: US
+  type(mech_forcing), intent(inout) :: forces
+  type(forcing), intent(inout) :: fluxes
+  type(time_type), intent(in) :: Time
+  real, intent(in) :: interval
+  integer :: i, j
+  real :: now_s, end_s, shelf_p
+  if (.not.linear_shelf_load_enabled(CS)) return
+  if (CS%static_compensation_bug .or. .not.CS%constant_sea_level) &
+    call MOM_error(FATAL, 'Linear mechanical load requires incremental sea-level compensation')
+  now_s = time_to_real(Time) ; end_s = now_s+interval*US%T_to_s
+  if (interval <= 0.0) call MOM_error(FATAL, 'Nonpositive mechanical ramp interval')
+  ! External continuations remain exchange aligned: a mid-exchange coupled
+  ! restart would additionally need the original held melt/forcing history.
+  if (CS%ramp_end_s >= 0.0 .and. abs(now_s-CS%ramp_end_s) > 0.5) &
+    call MOM_error(FATAL, 'Mechanical ramp continuation is not at its exchange boundary')
+  if (CS%ramp_applied_s >= 0.0 .and. abs(now_s-CS%ramp_applied_s) > 0.5) &
+    call MOM_error(FATAL, 'Mechanical ramp restart has unapplied or duplicate increments')
+  do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    CS%ramp_received(i,j) = CS%ISS%mass_shelf(i,j)*CS%ISS%area_shelf_h(i,j)*G%IareaT(i,j)
+    shelf_p = CS%g_Earth*CS%ramp_received(i,j)
+    CS%ramp_base_p(i,j) = forces%p_surf(i,j)-shelf_p
+    if (associated(forces%p_surf_full)) CS%ramp_base_p_full(i,j) = forces%p_surf_full(i,j)-shelf_p
+    if (associated(fluxes%p_surf)) CS%ramp_base_fp(i,j) = fluxes%p_surf(i,j)-shelf_p
+    if (associated(fluxes%p_surf_full)) CS%ramp_base_fp_full(i,j) = fluxes%p_surf_full(i,j)-shelf_p
+  enddo ; enddo
+  call pass_var(CS%ramp_received, G%domain, complete=.false.)
+  call pass_var(CS%ramp_base_p, G%domain, complete=.false.)
+  call pass_var(CS%ramp_base_p_full, G%domain, complete=.false.)
+  call pass_var(CS%ramp_base_fp, G%domain, complete=.false.)
+  call pass_var(CS%ramp_base_fp_full, G%domain, complete=.true.)
+  CS%ramp_from = CS%ramp_applied ; CS%ramp_to = CS%ramp_received
+  CS%ramp_start_s = now_s ; CS%ramp_end_s = end_s ; CS%ramp_applied_s = now_s
+  CS%ramp_base_vprec = 0.0 ; CS%ramp_base_sens = 0.0 ; CS%ramp_base_salt = 0.0
+  if (associated(fluxes%vprec)) CS%ramp_base_vprec = fluxes%vprec
+  if (associated(fluxes%sens)) CS%ramp_base_sens = fluxes%sens
+  if (associated(fluxes%salt_flux)) CS%ramp_base_salt = fluxes%salt_flux
+  CS%ramp_int_vprec = 0.0 ; CS%ramp_int_sens = 0.0 ; CS%ramp_int_salt = 0.0
+  ! Even pre-loop EOS/mixing setup must see the applied start load, not the
+  ! newly received target. Basal fluxes were already computed above this hook.
+  forces%p_surf = CS%ramp_base_p+CS%g_Earth*CS%ramp_from
+  if (associated(forces%p_surf_full)) forces%p_surf_full = CS%ramp_base_p_full+CS%g_Earth*CS%ramp_from
+  if (associated(fluxes%p_surf)) fluxes%p_surf = CS%ramp_base_fp+CS%g_Earth*CS%ramp_from
+  if (associated(fluxes%p_surf_full)) fluxes%p_surf_full = CS%ramp_base_fp_full+CS%g_Earth*CS%ramp_from
+end subroutine prepare_linear_shelf_load
+
+subroutine advance_linear_shelf_load(CS, G, GV, US, forces, fluxes, Time, interval, p_begin, p_end)
+  type(ice_shelf_CS), pointer :: CS
+  type(ocean_grid_type), intent(in) :: G
+  type(verticalGrid_type), intent(in) :: GV
+  type(unit_scale_type), intent(in) :: US
+  type(mech_forcing), intent(inout) :: forces
+  type(forcing), intent(inout) :: fluxes
+  type(time_type), intent(in) :: Time
+  real, intent(in) :: interval
+  real, intent(out) :: p_begin(:,:), p_end(:,:)
+  real :: now_s, end_s, a, b, duration, shelf_p
+  character(len=256) :: message
+  integer :: i, j, ii, jj
+  now_s = time_to_real(Time) ; end_s = now_s+interval*US%T_to_s
+  duration = CS%ramp_end_s-CS%ramp_start_s
+  if (duration <= 0.0 .or. interval <= 0.0 .or. abs(now_s-CS%ramp_applied_s) > 0.5 .or. &
+      end_s > CS%ramp_end_s+0.5) call MOM_error(FATAL, 'Invalid or repeated mechanical load increment')
+  a = max(0.0,min(1.0,(now_s-CS%ramp_start_s)/duration))
+  b = max(0.0,min(1.0,(end_s-CS%ramp_start_s)/duration))
+  ! Explicit index conversion handles MOM's possibly non-unit domain bounds.
+  do j=G%jsd,G%jed ; do i=G%isd,G%ied
+    ii=i-G%isd+1 ; jj=j-G%jsd+1
+    p_begin(ii,jj) = CS%ramp_base_p(i,j)+CS%g_Earth*((1.0-a)*CS%ramp_from(i,j)+a*CS%ramp_to(i,j))
+    CS%ramp_applied(i,j) = (1.0-b)*CS%ramp_from(i,j)+b*CS%ramp_to(i,j)
+    if (b == 1.0) CS%ramp_applied(i,j) = CS%ramp_to(i,j)
+    shelf_p = CS%g_Earth*CS%ramp_applied(i,j)
+    p_end(ii,jj) = CS%ramp_base_p(i,j)+shelf_p
+    forces%p_surf(i,j) = p_end(ii,jj)
+    if (associated(forces%p_surf_full)) forces%p_surf_full(i,j) = CS%ramp_base_p_full(i,j)+shelf_p
+    if (associated(fluxes%p_surf)) fluxes%p_surf(i,j) = CS%ramp_base_fp(i,j)+shelf_p
+    if (associated(fluxes%p_surf_full)) fluxes%p_surf_full(i,j) = CS%ramp_base_fp_full(i,j)+shelf_p
+  enddo ; enddo
+  if (.not.associated(fluxes%vprec)) allocate(fluxes%vprec(G%isd:G%ied,G%jsd:G%jed))
+  if (.not.associated(fluxes%sens)) allocate(fluxes%sens(G%isd:G%ied,G%jsd:G%jed))
+  if (.not.associated(fluxes%salt_flux)) allocate(fluxes%salt_flux(G%isd:G%ied,G%jsd:G%jed))
+  ! Restore the uncompensated held sources, never the previous corrected ones.
+  fluxes%vprec = CS%ramp_base_vprec
+  fluxes%sens = CS%ramp_base_sens
+  fluxes%salt_flux = CS%ramp_base_salt
+  call set_net_mass_forcing(fluxes, forces, G, US)
+  call apply_incremental_compensation(CS, G, GV, US, forces, fluxes, Time, interval)
+  CS%ramp_int_vprec = CS%ramp_int_vprec+interval*fluxes%vprec
+  CS%ramp_int_sens = CS%ramp_int_sens+interval*fluxes%sens
+  CS%ramp_int_salt = CS%ramp_int_salt+interval*fluxes%salt_flux
+  CS%ramp_applied_s = end_s
+  write(message,'(a,es23.15,a,es15.7,a,f12.9,a,f12.9)') &
+      'LOAD_RAMP time_s=',now_s,' dt_s=',interval*US%T_to_s,' alpha_begin=',a,' alpha_end=',b
+  call MOM_mesg(message)
+end subroutine advance_linear_shelf_load
+
+! Driver diagnostics are posted once per exchange. Present their true averages
+! temporarily, then restore the endpoint forcing before restarts/next import.
+subroutine linear_shelf_diagnostic_fluxes(CS, G, US, forces, fluxes, averaged)
+  type(ice_shelf_CS), pointer :: CS
+  type(ocean_grid_type), intent(in) :: G
+  type(unit_scale_type), intent(in) :: US
+  type(mech_forcing), intent(inout) :: forces
+  type(forcing), intent(inout) :: fluxes
+  logical, intent(in) :: averaged
+  real :: duration, shelf_p
+  integer :: i, j
+  if (.not.linear_shelf_load_enabled(CS)) return
+  duration = (CS%ramp_end_s-CS%ramp_start_s)*US%s_to_T
+  if (averaged) then
+    CS%ramp_last_vprec = fluxes%vprec ; CS%ramp_last_sens = fluxes%sens
+    CS%ramp_last_salt = fluxes%salt_flux
+    fluxes%vprec = CS%ramp_int_vprec/duration
+    fluxes%sens = CS%ramp_int_sens/duration
+    fluxes%salt_flux = CS%ramp_int_salt/duration
+  else
+    fluxes%vprec = CS%ramp_last_vprec ; fluxes%sens = CS%ramp_last_sens
+    fluxes%salt_flux = CS%ramp_last_salt
+  endif
+  do j=G%jsd,G%jed ; do i=G%isd,G%ied
+    shelf_p = CS%g_Earth*CS%ramp_applied(i,j)
+    if (averaged) shelf_p = 0.5*CS%g_Earth*(CS%ramp_from(i,j)+CS%ramp_to(i,j))
+    forces%p_surf(i,j) = CS%ramp_base_p(i,j)+shelf_p
+    if (associated(forces%p_surf_full)) forces%p_surf_full(i,j) = CS%ramp_base_p_full(i,j)+shelf_p
+    if (associated(fluxes%p_surf)) fluxes%p_surf(i,j) = CS%ramp_base_fp(i,j)+shelf_p
+    if (associated(fluxes%p_surf_full)) fluxes%p_surf_full(i,j) = CS%ramp_base_fp_full(i,j)+shelf_p
+  enddo ; enddo
+  call set_net_mass_forcing(fluxes, forces, G, US)
+end subroutine linear_shelf_diagnostic_fluxes
+
+!> True only for the private thermal cadence or shelf-only frazil experiment.
+logical function shelf_thermal_enabled(CS)
+  type(ice_shelf_CS), pointer :: CS !< Shelf control structure.
+  shelf_thermal_enabled = .false.
+  if (.not.associated(CS)) return
+  shelf_thermal_enabled = (CS%thermo_interval > 0.0 .or. trim(CS%frazil_region) == 'full_floating_shelf')
+end function shelf_thermal_enabled
+
+!> Observe either enabled thermal physics or the independent legacy audit.
+logical function shelf_thermal_observed(CS)
+  type(ice_shelf_CS), pointer :: CS !< Shelf control structure.
+  shelf_thermal_observed = .false.
+  if (.not.associated(CS)) return
+  shelf_thermal_observed = shelf_thermal_enabled(CS) .or. CS%thermal_audit
+end function shelf_thermal_observed
+
+!> Duration for the currently calculated flux, including pending frazil uptake.
+real function shelf_thermal_interval(CS, external_interval) result(interval)
+  type(ice_shelf_CS), pointer :: CS !< Shelf control structure.
+  real, intent(in) :: external_interval !< External exchange duration [T ~> s].
+  real :: cycles ! Number of refresh periods per exchange [nondim].
+  interval = external_interval
+  if (.not.shelf_thermal_enabled(CS)) return
+  if (CS%thermo_interval > 0.0) then
+    cycles = external_interval/CS%thermo_interval
+    if (cycles < 1.0 .or. abs(cycles-real(nint(cycles))) > 1.e-9) &
+      call MOM_error(FATAL, 'MOM_ice_shelf: thermal interval must divide external exchange')
+    interval = CS%thermo_interval
+  endif
+end function shelf_thermal_interval
+
+!> Register optional thermal restarts; missing parent fields initialize to zero.
+subroutine register_shelf_thermal(CS, G, US)
+  type(ice_shelf_CS), pointer :: CS !< Shelf control structure.
+  type(ocean_grid_type), intent(in) :: G !< Ocean grid.
+  type(unit_scale_type), intent(in) :: US !< Dimensional scales.
+  if (.not.shelf_thermal_observed(CS)) return
+  allocate(CS%thermo_external(G%isd:G%ied,G%jsd:G%jed,14), source=0.0)
+  allocate(CS%sens_support(G%isd:G%ied,G%jsd:G%jed), source=1.0)
+  allocate(CS%sens_potential(G%isd:G%ied,G%jsd:G%jed,4), source=0.0)
+  allocate(CS%sens_integral(G%isd:G%ied,G%jsd:G%jed,4), source=0.0)
+  allocate(CS%sens_gross(G%isd:G%ied,G%jsd:G%jed,2), source=0.0)
+  allocate(CS%sens_heat_rate(G%isd:G%ied,G%jsd:G%jed,3), source=0.0)
+  allocate(CS%sens_heat_integral(G%isd:G%ied,G%jsd:G%jed,3), source=0.0)
+  call register_restart_field(CS%sens_integral(:,:,4), 'sens_potential_ocean_heat', .false., CS%restart_CSp, &
+       units='J m-2', longname='Potential heat into ocean per represented shelf area', &
+       conversion=US%Q_to_J_kg*US%RZ_to_kg_m2)
+  call register_restart_field(CS%sens_heat_integral(:,:,1), 'sens_basal_ocean_heat', .false., CS%restart_CSp, &
+       units='J m-2', longname='Applied basal heat into ocean per full cell area', &
+       conversion=US%Q_to_J_kg*US%RZ_to_kg_m2)
+  call register_restart_field(CS%sens_heat_integral(:,:,2), 'sens_external_ocean_heat', .false., CS%restart_CSp, &
+       units='J m-2', longname='External sensible heat per full cell area', &
+       conversion=US%Q_to_J_kg*US%RZ_to_kg_m2)
+  call register_restart_field(CS%sens_heat_integral(:,:,3), 'sens_compensation_heat', .false., CS%restart_CSp, &
+       units='J m-2', longname='Incremental compensation heat per full cell area', &
+       conversion=US%Q_to_J_kg*US%RZ_to_kg_m2)
+
+  call register_restart_field(CS%sens_gross(:,:,1), 'sens_potential_melt', .false., CS%restart_CSp, &
+       units='kg m-2', longname='Potential melting integral', conversion=US%RZ_to_kg_m2)
+  call register_restart_field(CS%sens_gross(:,:,2), 'sens_potential_freeze', .false., CS%restart_CSp, &
+       units='kg m-2', longname='Potential freezing integral', conversion=US%RZ_to_kg_m2)
+  call register_restart_field(CS%sens_support, 'sens_rule_support', .false., CS%restart_CSp, &
+       units='1', longname='Distinct full-cell ISSM melt-rule support')
+  call register_restart_field(CS%sens_integral(:,:,1), 'sens_potential_mass', .false., CS%restart_CSp, &
+       units='kg m-2', longname='Potential basal mass integral', conversion=US%RZ_to_kg_m2)
+  call register_restart_field(CS%sens_integral(:,:,2), 'sens_potential_ice_heat', .false., CS%restart_CSp, &
+       units='J m-2', longname='Potential heat into ice integral', conversion=US%Q_to_J_kg*US%RZ_to_kg_m2)
+  call register_restart_field(CS%sens_integral(:,:,3), 'sens_potential_salt', .false., CS%restart_CSp, &
+       units='kg m-2', longname='Potential basal salt integral', conversion=US%RZ_to_kg_m2)
+  allocate(CS%thermo_int_mass(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%thermo_int_heat(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%thermo_int_salt(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%thermo_int_temp(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%thermo_gross_melt(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%thermo_gross_freeze(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%thermo_native_integrals(G%isd:G%ied,G%jsd:G%jed,12), source=0.0)
+  allocate(CS%thermo_native_last(G%isd:G%ied,G%jsd:G%jed,12), source=0.0)
+  allocate(CS%thermo_frazil_before(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%thermo_frazil_heat(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%thermo_frazil_last(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%thermo_interface_water(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%thermo_int_interface(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%thermo_int_uptake(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%thermo_gross_interface_melt(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%thermo_gross_interface_freeze(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(CS%thermo_uptake_rate(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  call register_restart_field(CS%thermo_int_interface, 'thermal_interface_mass', .false., CS%restart_CSp, &
+      units='kg m-2', longname='Exchange integral per shelf area', conversion=US%RZ_to_kg_m2)
+  call register_restart_field(CS%thermo_int_uptake, 'thermal_frazil_uptake_mass', .false., CS%restart_CSp, &
+      units='kg m-2', longname='Exchange integral per shelf area', conversion=US%RZ_to_kg_m2)
+  call register_restart_field(CS%thermo_gross_interface_melt, 'thermal_interface_gross_melt', .false., CS%restart_CSp, &
+      units='kg m-2', longname='Exchange integral per shelf area', conversion=US%RZ_to_kg_m2)
+  call register_restart_field(CS%thermo_gross_interface_freeze, 'thermal_interface_gross_freeze', .false., CS%restart_CSp, &
+      units='kg m-2', longname='Exchange integral per shelf area', conversion=US%RZ_to_kg_m2)
+  call register_restart_field(CS%thermo_native_integrals(:,:,1), 'thermal_applied_lprec', &
+      .false., CS%restart_CSp, units='kg m-2', longname='Integrated applied native forcing', &
+      conversion=US%RZ_to_kg_m2)
+  call register_restart_field(CS%thermo_native_integrals(:,:,2), 'thermal_applied_evap', &
+      .false., CS%restart_CSp, units='kg m-2', longname='Integrated applied native forcing', &
+      conversion=US%RZ_to_kg_m2)
+  call register_restart_field(CS%thermo_native_integrals(:,:,3), 'thermal_applied_vprec', &
+      .false., CS%restart_CSp, units='kg m-2', longname='Integrated applied native forcing', &
+      conversion=US%RZ_to_kg_m2)
+  call register_restart_field(CS%thermo_native_integrals(:,:,4), 'thermal_applied_heat', &
+      .false., CS%restart_CSp, units='J m-2', longname='Integrated applied native forcing', &
+      conversion=US%Q_to_J_kg*US%RZ_to_kg_m2)
+  call register_restart_field(CS%thermo_native_integrals(:,:,5), 'thermal_applied_salt', &
+      .false., CS%restart_CSp, units='kg m-2', longname='Integrated applied native forcing', &
+      conversion=US%RZ_to_kg_m2)
+  call register_restart_field(CS%thermo_native_integrals(:,:,6), 'thermal_applied_hc_evap', &
+      .false., CS%restart_CSp, units='J m-2', longname='Integrated applied native heat input', &
+      conversion=US%Q_to_J_kg*US%RZ_to_kg_m2)
+  call register_restart_field(CS%thermo_native_integrals(:,:,7), 'thermal_applied_hc_lprec', &
+      .false., CS%restart_CSp, units='J m-2', longname='Integrated applied native heat input', &
+      conversion=US%Q_to_J_kg*US%RZ_to_kg_m2)
+  call register_restart_field(CS%thermo_native_integrals(:,:,8), 'thermal_applied_hc_cond', &
+      .false., CS%restart_CSp, units='J m-2', longname='Integrated applied native heat input', &
+      conversion=US%Q_to_J_kg*US%RZ_to_kg_m2)
+  call register_restart_field(CS%thermo_native_integrals(:,:,9), 'thermal_applied_hc_fprec', &
+      .false., CS%restart_CSp, units='J m-2', longname='Integrated applied native heat input', &
+      conversion=US%Q_to_J_kg*US%RZ_to_kg_m2)
+  call register_restart_field(CS%thermo_native_integrals(:,:,10), 'thermal_applied_hc_lrunoff', &
+      .false., CS%restart_CSp, units='J m-2', longname='Integrated applied native heat input', &
+      conversion=US%Q_to_J_kg*US%RZ_to_kg_m2)
+  call register_restart_field(CS%thermo_native_integrals(:,:,11), 'thermal_applied_hc_frunoff', &
+      .false., CS%restart_CSp, units='J m-2', longname='Integrated applied native heat input', &
+      conversion=US%Q_to_J_kg*US%RZ_to_kg_m2)
+  call register_restart_field(CS%thermo_native_integrals(:,:,12), 'thermal_applied_heat_added', &
+      .false., CS%restart_CSp, units='J m-2', longname='Integrated applied native heat input', &
+      conversion=US%Q_to_J_kg*US%RZ_to_kg_m2)
+  call register_restart_field(CS%thermo_start_s, 'thermal_exchange_start_s', .false., CS%restart_CSp, &
+      units='s', longname='Thermal source exchange start on the native model clock')
+  call register_restart_field(CS%thermo_end_s, 'thermal_exchange_end_s', .false., CS%restart_CSp, &
+      units='s', longname='Thermal source exchange end on the native model clock')
+  call register_restart_field(CS%thermo_next_s, 'thermal_next_refresh_s', .false., CS%restart_CSp, &
+      units='s', longname='Next thermal refresh on the native model clock')
+  call register_restart_field(CS%thermo_elapsed, 'thermal_integrated_duration', .false., CS%restart_CSp, &
+      units='s', longname='Elapsed duration of signed basal flux integral', conversion=US%T_to_s)
+  call register_restart_field(CS%thermo_int_mass, 'thermal_integrated_mass', .false., CS%restart_CSp, &
+      units='kg m-2', longname='Signed basal mass transferred per covered ice area', conversion=US%RZ_to_kg_m2)
+  call register_restart_field(CS%thermo_int_heat, 'thermal_integrated_heat', .false., CS%restart_CSp, &
+      units='J m-2', longname='Heat transferred into ice per covered ice area', &
+      conversion=US%Q_to_J_kg*US%RZ_to_kg_m2)
+  call register_restart_field(CS%thermo_int_salt, 'thermal_integrated_salt', .false., CS%restart_CSp, &
+      units='kg m-2', longname='Salt transferred into ocean per covered ice area', conversion=US%RZ_to_kg_m2)
+  call register_restart_field(CS%thermo_int_temp, 'thermal_int_interface_temp', .false., CS%restart_CSp, &
+      units='degC s', longname='Time integral of ice interface temperature', conversion=US%C_to_degC*US%T_to_s)
+  call register_restart_field(CS%thermo_gross_melt, 'thermal_gross_melting', .false., CS%restart_CSp, &
+      units='kg m-2', longname='Gross positive basal mass transfer', conversion=US%RZ_to_kg_m2)
+  call register_restart_field(CS%thermo_gross_freeze, 'thermal_gross_freezing', .false., CS%restart_CSp, &
+      units='kg m-2', longname='Gross negative basal mass transfer magnitude', conversion=US%RZ_to_kg_m2)
+  call register_restart_field(CS%thermo_frazil_heat, 'thermal_frazil_heat', .false., CS%restart_CSp, &
+      units='J m-2', longname='Net frazil heating during this exchange', &
+      conversion=US%Q_to_J_kg*US%RZ_to_kg_m2)
+  if (trim(CS%frazil_region) == 'full_floating_shelf') &
+    call register_restart_field(CS%ISS%frazil, 'thermal_pending_shelf_frazil', .false., CS%restart_CSp, &
+      units='J m-2', longname='Pending shelf latent heat deficit; consumed exactly once', &
+      conversion=US%Q_to_J_kg*US%RZ_to_kg_m2)
+end subroutine register_shelf_thermal
+
+!> Save only fields changed by add_shelf_flux; never overwrite native accumulators.
+subroutine capture_shelf_external_fluxes(CS, G, fluxes)
+  type(ice_shelf_CS), pointer :: CS !< Shelf control structure.
+  type(ocean_grid_type), intent(in) :: G !< Ocean grid.
+  type(forcing), intent(in) :: fluxes !< Forcing before shelf and compensation.
+  if (.not.shelf_thermal_enabled(CS)) return
+  if (associated(fluxes%sw)) CS%thermo_external(:,:,1) = fluxes%sw(:,:)
+  if (associated(fluxes%sw_vis_dir)) CS%thermo_external(:,:,2) = fluxes%sw_vis_dir(:,:)
+  if (associated(fluxes%sw_vis_dif)) CS%thermo_external(:,:,3) = fluxes%sw_vis_dif(:,:)
+  if (associated(fluxes%sw_nir_dir)) CS%thermo_external(:,:,4) = fluxes%sw_nir_dir(:,:)
+  if (associated(fluxes%sw_nir_dif)) CS%thermo_external(:,:,5) = fluxes%sw_nir_dif(:,:)
+  if (associated(fluxes%lw)) CS%thermo_external(:,:,6) = fluxes%lw(:,:)
+  if (associated(fluxes%latent)) CS%thermo_external(:,:,7) = fluxes%latent(:,:)
+  if (associated(fluxes%evap)) CS%thermo_external(:,:,8) = fluxes%evap(:,:)
+  if (associated(fluxes%lprec)) CS%thermo_external(:,:,9) = fluxes%lprec(:,:)
+  if (associated(fluxes%sens)) CS%thermo_external(:,:,10) = fluxes%sens(:,:)
+  if (associated(fluxes%salt_flux)) CS%thermo_external(:,:,11) = fluxes%salt_flux(:,:)
+  if (associated(fluxes%vprec)) CS%thermo_external(:,:,12) = fluxes%vprec(:,:)
+  if (associated(fluxes%p_surf)) CS%thermo_external(:,:,13) = fluxes%p_surf(:,:)
+  if (associated(fluxes%p_surf_full)) CS%thermo_external(:,:,14) = fluxes%p_surf_full(:,:)
+end subroutine capture_shelf_external_fluxes
+
+!> Start an exchange only after its predecessor is fully integrated.
+subroutine begin_shelf_thermal_exchange(CS, G, US, Time, interval)
+  type(ice_shelf_CS), pointer :: CS !< Shelf control structure.
+  type(ocean_grid_type), intent(in) :: G !< Ocean grid.
+  type(unit_scale_type), intent(in) :: US !< Dimensional scales.
+  type(time_type), intent(in) :: Time !< Native exchange start.
+  real, intent(in) :: interval !< External exchange duration [T ~> s].
+  real :: now_s ! Native model time [s].
+  if (.not.shelf_thermal_observed(CS)) return
+  now_s = time_to_real(Time)
+  if (CS%thermo_end_s >= 0.0) then
+    if (abs(now_s-CS%thermo_end_s) > 0.5 .or. &
+        abs(CS%thermo_elapsed*US%T_to_s-(CS%thermo_end_s-CS%thermo_start_s)) > 0.5) &
+      call MOM_error(FATAL, 'MOM_ice_shelf: incomplete thermal exchange or non-boundary restart')
+  endif
+  CS%thermo_start_s = now_s
+  CS%thermo_end_s = now_s+interval*US%T_to_s
+  CS%thermo_next_s = now_s+shelf_thermal_interval(CS, interval)*US%T_to_s
+  CS%thermo_elapsed = 0.0
+  CS%sens_integral(:,:,:) = 0.0
+  CS%sens_heat_integral(:,:,:) = 0.0
+  CS%sens_gross(:,:,:) = 0.0
+  CS%thermo_int_mass(:,:) = 0.0 ; CS%thermo_int_heat(:,:) = 0.0
+  CS%thermo_int_salt(:,:) = 0.0 ; CS%thermo_int_temp(:,:) = 0.0
+  CS%thermo_gross_melt(:,:) = 0.0 ; CS%thermo_gross_freeze(:,:) = 0.0
+  CS%thermo_native_integrals(:,:,:) = 0.0
+  CS%thermo_frazil_heat(:,:) = 0.0
+  CS%thermo_int_interface(:,:) = 0.0 ; CS%thermo_int_uptake(:,:) = 0.0
+  CS%thermo_gross_interface_melt(:,:) = 0.0 ; CS%thermo_gross_interface_freeze(:,:) = 0.0
+end subroutine begin_shelf_thermal_exchange
+
+!> Update eligibility and optionally transfer an existing latent reservoir once.
+subroutine prepare_shelf_frazil(CS, G, GV, h, tv, transfer)
+  type(ice_shelf_CS), pointer :: CS !< Shelf control structure.
+  type(ocean_grid_type), intent(in) :: G !< Ocean grid.
+  type(verticalGrid_type), intent(in) :: GV !< Vertical grid.
+  real, intent(in) :: h(SZI_(G),SZJ_(G),SZK_(GV)) !< Ocean layer thickness [H ~> m or kg m-2].
+  type(thermo_var_ptrs), intent(inout) :: tv !< Ocean thermodynamics and native frazil reservoir.
+  logical, intent(in) :: transfer !< Consume eligible pending deficit at a flux refresh.
+  real :: column_mass ! Column water mass [R Z ~> kg m-2].
+  integer :: i, j, k
+  if (trim(CS%frazil_region) /= 'full_floating_shelf') return
+  if (.not.associated(tv%frazil)) &
+    call MOM_error(FATAL, 'MOM_ice_shelf: shelf-only frazil requires FRAZIL=True')
+  if (.not.associated(tv%shelf_frazil_mask)) &
+    allocate(tv%shelf_frazil_mask(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  tv%shelf_frazil_mask(:,:) = 0.0
+  do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    column_mass = 0.0
+    do k=1,GV%ke
+      column_mass = column_mass+h(i,j,k)*GV%H_to_RZ
+    enddo
+    if (G%mask2dT(i,j) <= 0.0 .or. G%areaT(i,j) <= 0.0) cycle
+    if (CS%ISS%area_shelf_h(i,j)*G%IareaT(i,j) < 1.0-1.e-12) cycle
+    if (CS%ISS%melt_mask(i,j) < 1.0-1.e-12 .or. column_mass <= CS%col_mass_melt_threshold) cycle
+    tv%shelf_frazil_mask(i,j) = 1.0
+    if (transfer) then
+      CS%ISS%frazil(i,j) = CS%ISS%frazil(i,j)+tv%frazil(i,j)
+      tv%frazil(i,j) = 0.0
+    endif
+  enddo ; enddo
+  call pass_var(tv%shelf_frazil_mask, G%domain)
+end subroutine prepare_shelf_frazil
+
+!> Whether a native step begins at a due refresh (never at the final boundary).
+logical function shelf_thermal_refresh_due(CS, Time) result(due)
+  type(ice_shelf_CS), pointer :: CS !< Shelf control structure.
+  type(time_type), intent(in) :: Time !< Dynamics step start.
+  real :: now_s ! Native time [s].
+  due = .false.
+  if (.not.shelf_thermal_enabled(CS)) return
+  now_s = time_to_real(Time)
+  if (now_s > CS%thermo_next_s+0.5) &
+    call MOM_error(FATAL, 'MOM_ice_shelf: missed thermal refresh; interval must divide DT')
+  due = abs(now_s-CS%thermo_next_s) < 0.5 .and. now_s < CS%thermo_end_s-0.5
+end function shelf_thermal_refresh_due
+
+!> Replace shelf fluxes from held external sources and the current ocean state.
+subroutine refresh_shelf_thermal(CS, G, US, forces, fluxes, sfc_state, Time)
+  type(ice_shelf_CS), pointer :: CS !< Shelf control structure.
+  type(ocean_grid_type), intent(in) :: G !< Ocean grid.
+  type(unit_scale_type), intent(in) :: US !< Dimensional scales.
+  type(mech_forcing), intent(inout) :: forces !< Mechanical forcing.
+  type(forcing), intent(inout) :: fluxes !< Native thermodynamic forcing.
+  type(surface), intent(inout) :: sfc_state !< Current mixed-layer ocean state.
+  type(time_type), intent(in) :: Time !< Native refresh time.
+  if (.not.shelf_thermal_refresh_due(CS, Time)) &
+    call MOM_error(FATAL, 'MOM_ice_shelf: unexpected or repeated thermal refresh')
+  if (associated(fluxes%sw)) fluxes%sw(:,:) = CS%thermo_external(:,:,1)
+  if (associated(fluxes%sw_vis_dir)) fluxes%sw_vis_dir(:,:) = CS%thermo_external(:,:,2)
+  if (associated(fluxes%sw_vis_dif)) fluxes%sw_vis_dif(:,:) = CS%thermo_external(:,:,3)
+  if (associated(fluxes%sw_nir_dir)) fluxes%sw_nir_dir(:,:) = CS%thermo_external(:,:,4)
+  if (associated(fluxes%sw_nir_dif)) fluxes%sw_nir_dif(:,:) = CS%thermo_external(:,:,5)
+  if (associated(fluxes%lw)) fluxes%lw(:,:) = CS%thermo_external(:,:,6)
+  if (associated(fluxes%latent)) fluxes%latent(:,:) = CS%thermo_external(:,:,7)
+  if (associated(fluxes%evap)) fluxes%evap(:,:) = CS%thermo_external(:,:,8)
+  if (associated(fluxes%lprec)) fluxes%lprec(:,:) = CS%thermo_external(:,:,9)
+  if (associated(fluxes%sens)) fluxes%sens(:,:) = CS%thermo_external(:,:,10)
+  if (associated(fluxes%salt_flux)) fluxes%salt_flux(:,:) = CS%thermo_external(:,:,11)
+  if (associated(fluxes%vprec)) fluxes%vprec(:,:) = CS%thermo_external(:,:,12)
+  if (associated(fluxes%p_surf)) fluxes%p_surf(:,:) = CS%thermo_external(:,:,13)
+  if (associated(fluxes%p_surf_full)) fluxes%p_surf_full(:,:) = CS%thermo_external(:,:,14)
+  call shelf_calc_flux(sfc_state, fluxes, Time, CS%thermo_interval, CS)
+  if (associated(fluxes%vprec)) CS%ramp_base_vprec(:,:) = fluxes%vprec(:,:)
+  if (associated(fluxes%sens)) CS%ramp_base_sens(:,:) = fluxes%sens(:,:)
+  if (associated(fluxes%salt_flux)) CS%ramp_base_salt(:,:) = fluxes%salt_flux(:,:)
+  call copy_common_forcing_fields(forces, fluxes, G, skip_pres=.true.)
+  CS%thermo_next_s = CS%thermo_next_s+CS%thermo_interval*US%T_to_s
+end subroutine refresh_shelf_thermal
+
+!> Integrate fluxes before their dynamics step and record six-hour local ledgers.
+subroutine accumulate_shelf_thermal(CS, G, US, h, tv, GV, Time, interval)
+  use MOM_coms, only : PE_here
+  type(ice_shelf_CS), pointer :: CS !< Shelf control structure.
+  type(ocean_grid_type), intent(in) :: G !< Ocean grid.
+  type(unit_scale_type), intent(in) :: US !< Dimensional scales.
+  type(verticalGrid_type), intent(in) :: GV !< Vertical grid.
+  real, intent(in) :: h(SZI_(G),SZJ_(G),SZK_(GV)) !< Ocean thickness [H ~> m or kg m-2].
+  type(thermo_var_ptrs), intent(in) :: tv !< Current ocean thermodynamics.
+  type(time_type), intent(in) :: Time !< Dynamics step start.
+  real, intent(in) :: interval !< Applied dynamics duration [T ~> s].
+  real :: now_s, previous_s ! Native model seconds [s].
+  real :: pressure, tf(1), salinity(1), pending ! Pressure [Pa], temperature [C], salinity [S], deficit [Q R Z].
+  character(len=96) :: filename
+  integer :: i, j, k
+  now_s = time_to_real(Time)
+  previous_s = CS%thermo_start_s+CS%thermo_elapsed*US%T_to_s
+  if (abs(now_s-previous_s) > 0.5 .or. now_s+interval*US%T_to_s > CS%thermo_end_s+0.5) &
+    call MOM_error(FATAL, 'MOM_ice_shelf: duplicate, missing or excessive thermal integration step')
+  CS%sens_integral(:,:,:) = CS%sens_integral(:,:,:)+interval*CS%sens_potential(:,:,:)
+  CS%sens_gross(:,:,1) = CS%sens_gross(:,:,1)+interval*max(CS%sens_potential(:,:,1),0.0)
+  CS%sens_gross(:,:,2) = CS%sens_gross(:,:,2)-interval*min(CS%sens_potential(:,:,1),0.0)
+  CS%thermo_int_mass(:,:) = CS%thermo_int_mass(:,:)+interval*CS%ISS%water_flux(:,:)
+  CS%thermo_int_heat(:,:) = CS%thermo_int_heat(:,:)-interval*CS%ISS%tflux_shelf(:,:)
+  CS%thermo_int_salt(:,:) = CS%thermo_int_salt(:,:)+interval*CS%ISS%salt_flux(:,:)
+  CS%thermo_int_temp(:,:) = CS%thermo_int_temp(:,:)+interval*CS%ISS%tfreeze(:,:)
+  CS%thermo_gross_melt(:,:) = CS%thermo_gross_melt(:,:)+interval*max(CS%ISS%water_flux(:,:),0.0)
+  CS%thermo_gross_freeze(:,:) = CS%thermo_gross_freeze(:,:)-interval*min(CS%ISS%water_flux(:,:),0.0)
+  CS%thermo_int_interface(:,:) = CS%thermo_int_interface(:,:)+interval*CS%thermo_interface_water(:,:)
+  CS%thermo_int_uptake(:,:) = CS%thermo_int_uptake(:,:)+interval*CS%thermo_uptake_rate(:,:)
+  CS%thermo_gross_interface_melt(:,:) = CS%thermo_gross_interface_melt(:,:)+ &
+      interval*max(CS%thermo_interface_water(:,:),0.0)
+  CS%thermo_gross_interface_freeze(:,:) = CS%thermo_gross_interface_freeze(:,:)- &
+      interval*min(CS%thermo_interface_water(:,:),0.0)
+  CS%thermo_elapsed = CS%thermo_elapsed+interval
+  if (associated(tv%frazil)) CS%thermo_frazil_before(:,:) = tv%frazil(:,:)
+  if (CS%thermo_unit == -1) then
+    write(filename,'("shelf_thermal.pe",i6.6,".csv")') PE_here()
+    open(newunit=CS%thermo_unit, file=trim(filename), status='new', action='write')
+    write(CS%thermo_unit,'(a)') 'time_s,x_m,y_m,k,T_C,S_psu,Tfreeze_C,p_received_Pa,p_applied_Pa,'// &
+      'h_m,mass_kg_m2_s,ocean_heat_W_m2,ice_heat_W_m2,salt_kg_m2_s,pending_frazil_J_m2,eligible,'// &
+      'mass_integral_kg_m2,gross_melt_kg_m2,gross_freeze_kg_m2'
+  endif
+  if (abs(modulo(now_s,21600.0)) > 0.5) return
+  do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    ! Two physical columns, including the documented extreme-cooling column.
+    if (abs(G%geoLonT(i,j)-623.0) > 0.01) cycle
+    if (abs(G%geoLatT(i,j)-79.0) > 0.01 .and. abs(G%geoLatT(i,j)-1.0) > 0.01) cycle
+    pressure = CS%g_Earth*CS%ramp_applied(i,j)
+    pending = 0.0
+    if (associated(tv%frazil)) pending = tv%frazil(i,j)
+    do k=1,GV%ke
+      pressure = pressure+0.5*GV%H_to_RZ*GV%g_Earth*h(i,j,k)
+      salinity(1) = tv%S(i,j,k)
+      call calculate_TFreeze(salinity, (/pressure/), tf, tv%eqn_of_state)
+      write(CS%thermo_unit,'(*(es24.16,:,","))') now_s, G%geoLonT(i,j)*1000.0, G%geoLatT(i,j)*1000.0, &
+        real(k), tv%T(i,j,k)*US%C_to_degC, tv%S(i,j,k)*US%S_to_ppt, tf(1)*US%C_to_degC, &
+        CS%g_Earth*CS%ISS%mass_shelf(i,j)*US%RL2_T2_to_Pa, &
+        CS%g_Earth*CS%ramp_applied(i,j)*US%RL2_T2_to_Pa, h(i,j,k)*GV%H_to_Z*US%Z_to_m, &
+        CS%ISS%water_flux(i,j)*US%RZ_T_to_kg_m2s, CS%ISS%tflux_ocn(i,j)*US%QRZ_T_to_W_m2, &
+        -CS%ISS%tflux_shelf(i,j)*US%QRZ_T_to_W_m2, CS%ISS%salt_flux(i,j)*US%RZ_T_to_kg_m2s, &
+        pending*US%Q_to_J_kg*US%RZ_to_kg_m2, CS%ISS%melt_mask(i,j), &
+        CS%thermo_int_mass(i,j)*US%RZ_to_kg_m2, CS%thermo_gross_melt(i,j)*US%RZ_to_kg_m2, &
+        CS%thermo_gross_freeze(i,j)*US%RZ_to_kg_m2
+      pressure = pressure+0.5*GV%H_to_RZ*GV%g_Earth*h(i,j,k)
+    enddo
+  enddo ; enddo
+  flush(CS%thermo_unit)
+end subroutine accumulate_shelf_thermal
+
+!> Accumulate the rates actually used, including native surface adjustments.
+subroutine accumulate_shelf_thermal_applied(CS, fluxes, tv, interval, G, GV, US, h, Time)
+  type(ice_shelf_CS), pointer :: CS !< Shelf control structure.
+  type(forcing), intent(in) :: fluxes !< Applied native forcing.
+  type(thermo_var_ptrs), intent(in) :: tv !< Endpoint thermodynamic state.
+  real, intent(in) :: interval !< Step duration [T ~> s].
+  type(ocean_grid_type), intent(in) :: G !< Ocean grid.
+  type(verticalGrid_type), intent(in) :: GV !< Vertical grid.
+  type(unit_scale_type), intent(in) :: US !< Unit conversions.
+  real, intent(in) :: h(SZI_(G),SZJ_(G),SZK_(GV)) !< Applied layer thickness [H].
+  type(time_type), intent(in) :: Time !< Native step start.
+  integer :: i, j
+  do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    CS%sens_heat_integral(i,j,:) = CS%sens_heat_integral(i,j,:)+interval*CS%sens_heat_rate(i,j,:)
+  enddo ; enddo ! i,j compute-domain loops
+  CS%thermo_native_integrals(:,:,1) = CS%thermo_native_integrals(:,:,1)+interval*fluxes%lprec(:,:)
+  CS%thermo_native_integrals(:,:,2) = CS%thermo_native_integrals(:,:,2)+interval*fluxes%evap(:,:)
+  CS%thermo_native_integrals(:,:,3) = CS%thermo_native_integrals(:,:,3)+interval*fluxes%vprec(:,:)
+  CS%thermo_native_integrals(:,:,4) = CS%thermo_native_integrals(:,:,4)+interval*fluxes%sens(:,:)
+  CS%thermo_native_integrals(:,:,5) = CS%thermo_native_integrals(:,:,5)+interval*fluxes%salt_flux(:,:)
+  if (associated(fluxes%heat_content_evap)) &
+    CS%thermo_native_integrals(:,:,6) = CS%thermo_native_integrals(:,:,6)+interval*fluxes%heat_content_evap(:,:)
+  if (associated(fluxes%heat_content_lprec)) &
+    CS%thermo_native_integrals(:,:,7) = CS%thermo_native_integrals(:,:,7)+interval*fluxes%heat_content_lprec(:,:)
+  if (associated(fluxes%heat_content_cond)) &
+    CS%thermo_native_integrals(:,:,8) = CS%thermo_native_integrals(:,:,8)+interval*fluxes%heat_content_cond(:,:)
+  if (associated(fluxes%heat_content_fprec)) &
+    CS%thermo_native_integrals(:,:,9) = CS%thermo_native_integrals(:,:,9)+interval*fluxes%heat_content_fprec(:,:)
+  if (associated(fluxes%heat_content_lrunoff)) &
+    CS%thermo_native_integrals(:,:,10) = CS%thermo_native_integrals(:,:,10)+interval*fluxes%heat_content_lrunoff(:,:)
+  if (associated(fluxes%heat_content_frunoff)) &
+    CS%thermo_native_integrals(:,:,11) = CS%thermo_native_integrals(:,:,11)+interval*fluxes%heat_content_frunoff(:,:)
+  if (associated(fluxes%heat_added)) &
+    CS%thermo_native_integrals(:,:,12) = CS%thermo_native_integrals(:,:,12)+interval*fluxes%heat_added(:,:)
+  if (associated(tv%frazil)) &
+    CS%thermo_frazil_heat(:,:) = CS%thermo_frazil_heat(:,:)+(tv%frazil(:,:)-CS%thermo_frazil_before(:,:))
+  if (CS%thermal_audit) call write_shelf_thermal_evidence(CS, G, GV, US, h, tv, Time, interval)
+end subroutine accumulate_shelf_thermal_applied
+
+!> Present exchange integrals to native stock accounting, then restore endpoints.
+subroutine shelf_thermal_accounting_fluxes(CS, fluxes, tv, averaged)
+  type(ice_shelf_CS), pointer :: CS !< Shelf control structure.
+  type(forcing), intent(inout) :: fluxes !< Native forcing.
+  type(thermo_var_ptrs), intent(inout) :: tv !< Native frazil reservoir.
+  logical, intent(in) :: averaged !< True before accumulate_net_input, false after.
+  if (.not.shelf_thermal_enabled(CS)) return
+  if (averaged) then
+    CS%thermo_native_last(:,:,1) = fluxes%lprec(:,:)
+    CS%thermo_native_last(:,:,2) = fluxes%evap(:,:)
+    CS%thermo_native_last(:,:,3) = fluxes%vprec(:,:)
+    CS%thermo_native_last(:,:,4) = fluxes%sens(:,:)
+    CS%thermo_native_last(:,:,5) = fluxes%salt_flux(:,:)
+    fluxes%lprec(:,:) = CS%thermo_native_integrals(:,:,1)/CS%thermo_elapsed
+    fluxes%evap(:,:) = CS%thermo_native_integrals(:,:,2)/CS%thermo_elapsed
+    fluxes%vprec(:,:) = CS%thermo_native_integrals(:,:,3)/CS%thermo_elapsed
+    fluxes%sens(:,:) = CS%thermo_native_integrals(:,:,4)/CS%thermo_elapsed
+    fluxes%salt_flux(:,:) = CS%thermo_native_integrals(:,:,5)/CS%thermo_elapsed
+    if (associated(fluxes%heat_content_evap)) then
+      CS%thermo_native_last(:,:,6) = fluxes%heat_content_evap(:,:)
+      fluxes%heat_content_evap(:,:) = CS%thermo_native_integrals(:,:,6)/CS%thermo_elapsed
+    endif
+    if (associated(fluxes%heat_content_lprec)) then
+      CS%thermo_native_last(:,:,7) = fluxes%heat_content_lprec(:,:)
+      fluxes%heat_content_lprec(:,:) = CS%thermo_native_integrals(:,:,7)/CS%thermo_elapsed
+    endif
+    if (associated(fluxes%heat_content_cond)) then
+      CS%thermo_native_last(:,:,8) = fluxes%heat_content_cond(:,:)
+      fluxes%heat_content_cond(:,:) = CS%thermo_native_integrals(:,:,8)/CS%thermo_elapsed
+    endif
+    if (associated(fluxes%heat_content_fprec)) then
+      CS%thermo_native_last(:,:,9) = fluxes%heat_content_fprec(:,:)
+      fluxes%heat_content_fprec(:,:) = CS%thermo_native_integrals(:,:,9)/CS%thermo_elapsed
+    endif
+    if (associated(fluxes%heat_content_lrunoff)) then
+      CS%thermo_native_last(:,:,10) = fluxes%heat_content_lrunoff(:,:)
+      fluxes%heat_content_lrunoff(:,:) = CS%thermo_native_integrals(:,:,10)/CS%thermo_elapsed
+    endif
+    if (associated(fluxes%heat_content_frunoff)) then
+      CS%thermo_native_last(:,:,11) = fluxes%heat_content_frunoff(:,:)
+      fluxes%heat_content_frunoff(:,:) = CS%thermo_native_integrals(:,:,11)/CS%thermo_elapsed
+    endif
+    if (associated(fluxes%heat_added)) then
+      CS%thermo_native_last(:,:,12) = fluxes%heat_added(:,:)
+      fluxes%heat_added(:,:) = CS%thermo_native_integrals(:,:,12)/CS%thermo_elapsed
+    endif
+    if (associated(tv%frazil)) then
+      CS%thermo_frazil_last(:,:) = tv%frazil(:,:)
+      tv%frazil(:,:) = CS%thermo_frazil_heat(:,:)
+    endif
+  else
+    fluxes%lprec(:,:) = CS%thermo_native_last(:,:,1)
+    fluxes%evap(:,:) = CS%thermo_native_last(:,:,2)
+    fluxes%vprec(:,:) = CS%thermo_native_last(:,:,3)
+    fluxes%sens(:,:) = CS%thermo_native_last(:,:,4)
+    fluxes%salt_flux(:,:) = CS%thermo_native_last(:,:,5)
+    if (associated(fluxes%heat_content_evap)) fluxes%heat_content_evap(:,:) = CS%thermo_native_last(:,:,6)
+    if (associated(fluxes%heat_content_lprec)) fluxes%heat_content_lprec(:,:) = CS%thermo_native_last(:,:,7)
+    if (associated(fluxes%heat_content_cond)) fluxes%heat_content_cond(:,:) = CS%thermo_native_last(:,:,8)
+    if (associated(fluxes%heat_content_fprec)) fluxes%heat_content_fprec(:,:) = CS%thermo_native_last(:,:,9)
+    if (associated(fluxes%heat_content_lrunoff)) fluxes%heat_content_lrunoff(:,:) = CS%thermo_native_last(:,:,10)
+    if (associated(fluxes%heat_content_frunoff)) fluxes%heat_content_frunoff(:,:) = CS%thermo_native_last(:,:,11)
+    if (associated(fluxes%heat_added)) fluxes%heat_added(:,:) = CS%thermo_native_last(:,:,12)
+    if (associated(tv%frazil)) tv%frazil(:,:) = CS%thermo_frazil_last(:,:)
+  endif
+end subroutine shelf_thermal_accounting_fluxes
+
+!> Release private thermal resources.
+subroutine end_shelf_thermal(CS)
+  type(ice_shelf_CS), pointer :: CS !< Shelf control structure.
+  if (.not.shelf_thermal_observed(CS)) return
+  if (CS%thermo_unit /= -1) close(CS%thermo_unit)
+  if (CS%thermo_exchange_unit /= -1) close(CS%thermo_exchange_unit)
+  if (CS%thermo_summary_unit /= -1) close(CS%thermo_summary_unit)
+  deallocate(CS%thermo_interface_water, CS%thermo_int_interface, CS%thermo_int_uptake)
+  deallocate(CS%thermo_gross_interface_melt, CS%thermo_gross_interface_freeze, CS%thermo_uptake_rate)
+  deallocate(CS%thermo_external, CS%thermo_int_mass, CS%thermo_int_heat, CS%thermo_int_salt, CS%thermo_int_temp)
+  deallocate(CS%thermo_gross_melt, CS%thermo_gross_freeze)
+  deallocate(CS%sens_support, CS%sens_potential, CS%sens_integral, CS%sens_gross)
+  deallocate(CS%sens_heat_rate, CS%sens_heat_integral)
+  deallocate(CS%thermo_native_integrals, CS%thermo_native_last)
+  deallocate(CS%thermo_frazil_before, CS%thermo_frazil_heat, CS%thermo_frazil_last)
+end subroutine end_shelf_thermal
+
+!> Persist every exchange's cell integrals and native-step supercooling volume-time.
+!! These observations never alter the held legacy sources or exported rates.
+subroutine write_shelf_thermal_evidence(CS, G, GV, US, h, tv, Time, interval)
+  use MOM_coms, only : PE_here
+  type(ice_shelf_CS), pointer :: CS !< Shelf control structure.
+  type(ocean_grid_type), intent(in) :: G !< Ocean grid.
+  type(verticalGrid_type), intent(in) :: GV !< Vertical grid.
+  type(unit_scale_type), intent(in) :: US !< Unit conversions.
+  real, intent(in) :: h(SZI_(G),SZJ_(G),SZK_(GV)) !< Native layer thickness [H].
+  type(thermo_var_ptrs), intent(in) :: tv !< Ocean temperature, salinity and latent reservoir.
+  type(time_type), intent(in) :: Time !< Step start.
+  real, intent(in) :: interval !< Dynamics duration [T].
+  real :: now_s, area, shelf_area, pressure, tf(1), salt(1), volume ! [s], [m2], [Pa], [C], [S], [m3].
+  real :: super_volume(2), minimum_margin(2), minimum_t, pending, adjustment_margin ! [m3], [C], [C], [J m-2].
+  real :: column_mass, scale_mass, scale_heat ! [R Z], mass conversion, heat conversion.
+  integer :: i, j, k, region
+  character(len=96) :: filename
+  now_s = time_to_real(Time)+interval*US%T_to_s
+  scale_mass = US%RZ_to_kg_m2
+  scale_heat = US%Q_to_J_kg*US%RZ_to_kg_m2
+  if (CS%thermo_exchange_unit == -1) then
+    write(filename,'("shelf_thermal_exchange.pe",i6.6,".csv")') PE_here()
+    open(newunit=CS%thermo_exchange_unit, file=trim(filename), status='new', action='write')
+    write(CS%thermo_exchange_unit,'(a)') 'start_s,end_s,x_m,y_m,cell_area_m2,shelf_area_m2,'// &
+      'mass_kg_m2,ice_heat_J_m2,salt_kg_m2,gross_melt_kg_m2,gross_freeze_kg_m2,'// &
+      'interface_mass_kg_m2,interface_melt_kg_m2,interface_freeze_kg_m2,frazil_uptake_kg_m2,'// &
+      'frazil_net_heat_J_m2,pending_native_J_m2,pending_shelf_J_m2,'// &
+      'applied_lprec_kg_m2,applied_evap_kg_m2,applied_vprec_kg_m2,applied_heat_J_m2,'// &
+      'applied_salt_kg_m2,rule_support,potential_mass_kg_m2,potential_ice_heat_J_m2,'// &
+      'potential_salt_kg_m2,potential_melt_kg_m2,potential_freeze_kg_m2,'// &
+      'potential_ocean_heat_J_m2,basal_ocean_heat_J_m2,external_ocean_heat_J_m2,compensation_heat_J_m2,'// &
+      'heat_content_evap_J_m2,heat_content_lprec_J_m2,heat_content_cond_J_m2,heat_content_fprec_J_m2,'// &
+      'heat_content_lrunoff_J_m2,heat_content_frunoff_J_m2,heat_added_J_m2'
+    write(filename,'("shelf_thermal_summary.pe",i6.6,".csv")') PE_here()
+    open(newunit=CS%thermo_summary_unit, file=trim(filename), status='new', action='write')
+    write(CS%thermo_summary_unit,'(a)') 'end_s,eligible_supercooled_volume_m3,excluded_supercooled_volume_m3,'// &
+      'eligible_volume_time_m3_s,excluded_volume_time_m3_s,eligible_min_margin_C,excluded_min_margin_C,min_T_C,'// &
+      'native_adjustment_min_margin_C'
+  endif
+  super_volume(:) = 0.0 ; minimum_margin(:) = huge(1.0) ; minimum_t = huge(1.0)
+  adjustment_margin = huge(1.0)
+  do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    if (G%mask2dT(i,j) <= 0.0 .or. G%areaT(i,j) <= 0.0) cycle
+    if (associated(tv%shelf_frazil_post_margin)) &
+      adjustment_margin = min(adjustment_margin, tv%shelf_frazil_post_margin(i,j)*US%C_to_degC)
+    area = G%areaT(i,j)*US%L_to_m**2
+    shelf_area = CS%ISS%area_shelf_h(i,j)*US%L_to_m**2
+    column_mass = 0.0
+    do k=1,GV%ke
+      column_mass = column_mass+h(i,j,k)*GV%H_to_RZ
+    enddo
+    region = 2
+    if (CS%ISS%area_shelf_h(i,j)*G%IareaT(i,j) >= 1.0-1.e-12 .and. &
+        CS%ISS%melt_mask(i,j) >= 1.0-1.e-12 .and. column_mass > CS%col_mass_melt_threshold) region = 1
+    pressure = CS%g_Earth*CS%ramp_applied(i,j)
+    do k=1,GV%ke
+      pressure = pressure+0.5*GV%H_to_RZ*GV%g_Earth*h(i,j,k)
+      salt(1) = tv%S(i,j,k)
+      call calculate_TFreeze(salt, (/pressure/), tf, tv%eqn_of_state)
+      if (h(i,j,k) > 10.0*(GV%Angstrom_H+GV%H_subroundoff)) then
+        volume = h(i,j,k)*GV%H_to_Z*US%Z_to_m*area
+        minimum_margin(region) = min(minimum_margin(region), (tv%T(i,j,k)-tf(1))*US%C_to_degC)
+        minimum_t = min(minimum_t, tv%T(i,j,k)*US%C_to_degC)
+        if (tv%T(i,j,k) < tf(1)) super_volume(region) = super_volume(region)+volume
+      endif
+      pressure = pressure+0.5*GV%H_to_RZ*GV%g_Earth*h(i,j,k)
+    enddo
+    if (abs(now_s-CS%thermo_end_s) < 0.5) then
+      pending = 0.0
+      if (associated(tv%frazil)) pending = tv%frazil(i,j)*scale_heat
+      write(CS%thermo_exchange_unit,'(*(es24.16,:,","))') CS%thermo_start_s, now_s, &
+        G%geoLonT(i,j)*1000.0, G%geoLatT(i,j)*1000.0, area, shelf_area, &
+        CS%thermo_int_mass(i,j)*scale_mass, CS%thermo_int_heat(i,j)*scale_heat, &
+        CS%thermo_int_salt(i,j)*scale_mass, CS%thermo_gross_melt(i,j)*scale_mass, &
+        CS%thermo_gross_freeze(i,j)*scale_mass, CS%thermo_int_interface(i,j)*scale_mass, &
+        CS%thermo_gross_interface_melt(i,j)*scale_mass, CS%thermo_gross_interface_freeze(i,j)*scale_mass, &
+        CS%thermo_int_uptake(i,j)*scale_mass, CS%thermo_frazil_heat(i,j)*scale_heat, &
+        pending, CS%ISS%frazil(i,j)*scale_heat, &
+        CS%thermo_native_integrals(i,j,1)*scale_mass, CS%thermo_native_integrals(i,j,2)*scale_mass, &
+        CS%thermo_native_integrals(i,j,3)*scale_mass, CS%thermo_native_integrals(i,j,4)*scale_heat, &
+        CS%thermo_native_integrals(i,j,5)*scale_mass, CS%sens_support(i,j), &
+        CS%sens_integral(i,j,1)*scale_mass, CS%sens_integral(i,j,2)*scale_heat, &
+        CS%sens_integral(i,j,3)*scale_mass, CS%sens_gross(i,j,1)*scale_mass, &
+        CS%sens_gross(i,j,2)*scale_mass, CS%sens_integral(i,j,4)*scale_heat, &
+        CS%sens_heat_integral(i,j,1)*scale_heat, CS%sens_heat_integral(i,j,2)*scale_heat, &
+        CS%sens_heat_integral(i,j,3)*scale_heat, CS%thermo_native_integrals(i,j,6:12)*scale_heat
+    endif
+  enddo ; enddo
+  CS%thermo_supercool_time(:) = CS%thermo_supercool_time(:)+super_volume(:)*interval*US%T_to_s
+  if (abs(modulo(now_s,21600.0)) < 0.5) then
+    write(CS%thermo_summary_unit,'(*(es24.16,:,","))') now_s, super_volume(:), &
+      CS%thermo_supercool_time(:), minimum_margin(:), minimum_t, adjustment_margin
+    CS%thermo_supercool_time(:) = 0.0
+    flush(CS%thermo_summary_unit)
+  endif
+  if (abs(now_s-CS%thermo_end_s) < 0.5) flush(CS%thermo_exchange_unit)
+end subroutine write_shelf_thermal_evidence
+
+!> Hold one incoming rule support per external interval; no geometry mutation.
+subroutine set_sensitivity_exchange_support(CS, G, support, is, ie, js, je)
+  type(ice_shelf_CS), pointer :: CS !< Shelf control structure.
+  type(ocean_grid_type), intent(in) :: G !< Native ocean grid.
+  integer, intent(in) :: is, ie, js, je !< Incoming array bounds.
+  real(real64), intent(in) :: support(is:ie,js:je) !< Full-cell support [nondim].
+  integer :: i, j, ig, jg
+  if (.not. associated(CS)) return
+  if (.not. CS%sensitivity_support) return
+  if (.not. associated(CS%sens_support)) &
+    call MOM_error(FATAL, 'MOM_ice_shelf/set_sensitivity_exchange_support: storage unavailable')
+  do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    ig = (i + is) - G%isc ; jg = (j + js) - G%jsc
+    if (.not. ieee_is_finite(support(ig,jg)) .or. support(ig,jg) < -1.e-10_real64 .or. &
+        support(ig,jg) > (1.0_real64 + 1.e-10_real64)) &
+      call MOM_error(FATAL, 'MOM_ice_shelf/set_sensitivity_exchange_support: support outside [0,1] or nonfinite')
+    CS%sens_support(i,j) = max(0.0_real64, min(1.0_real64, support(ig,jg)))
+  enddo ; enddo ! i,j compute-domain loops
+  call pass_var(CS%sens_support, G%domain)
+end subroutine set_sensitivity_exchange_support
 
 end module MOM_ice_shelf

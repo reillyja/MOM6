@@ -144,6 +144,8 @@ type, public :: ALE_sponge_CS ; private
                                    !! sponges are replaced by the value above [Z ~> m].
                                    !! It is not clear why this needs to be greater than 0.
 
+  integer :: thermal_heat_id = -1 !< Exact column heat input by restoring.
+  integer :: thermal_salt_id = -1 !< Exact column salt input by restoring.
   !>@{ Diagnostic IDs
   integer, dimension(MAX_FIELDS_) :: id_sp_tendency = reshape([-1], [MAX_FIELDS_], [-1]) !< Diagnostic ids for tracer
                                                                                          !! tendencies due to sponges.
@@ -672,6 +674,10 @@ subroutine init_ALE_sponge_diags(Time, G, diag, CS, US)
   integer :: m
 
   CS%diag => diag
+  CS%thermal_heat_id = register_diag_field('ocean_model', 'thermal_sponge_heat', diag%axesT1, Time, &
+      long_name='Exact column heat input from native ALE sponge', units='W m-2')
+  CS%thermal_salt_id = register_diag_field('ocean_model', 'thermal_sponge_salt', diag%axesT1, Time, &
+      long_name='Exact column salt input from native ALE sponge', units='kg m-2 s-1')
 
   do m=1,CS%fldno
     if ((trim(CS%Ref_val(m)%unit) == 'none') .or. (len_trim(CS%Ref_val(m)%unit) == 0)) then
@@ -952,6 +958,10 @@ subroutine apply_ALE_sponge(h, tv, dt, G, GV, US, CS, Time)
   type(time_type),           intent(in)    :: Time !< The current model date
 
   ! Local variables
+  real :: old_column(SZK_(GV)) ! Native profile before restoring [C] or [S].
+  real, allocatable :: content_change(:,:) ! Integrated change [C H] or [S H], then physical flux.
+  real :: flux_conversion ! Native content/time to W m-2 or kg m-2 s-1.
+  integer :: thermal_id ! Requested exact column diagnostic, or -1.
   real :: damp                                  ! The timestep times the local damping coefficient [nondim].
   real :: I1pdamp                               ! I1pdamp is 1/(1 + damp). [nondim].
   real, allocatable, dimension(:) :: tmp_val2   ! data values on the original grid [various]
@@ -1034,6 +1044,10 @@ subroutine apply_ALE_sponge(h, tv, dt, G, GV, US, CS, Time)
 
   tmp_val1(:) = 0.0 ; dz_col(:) = 0.0
   do m=1,CS%fldno
+    thermal_id = -1
+    if (trim(CS%Ref_val(m)%name) == 'temp') thermal_id = CS%thermal_heat_id
+    if (trim(CS%Ref_val(m)%name) == 'salt') thermal_id = CS%thermal_salt_id
+    if (thermal_id > 0) allocate(content_change(G%isd:G%ied,G%jsd:G%jed), source=0.0)
     nz_data = CS%Ref_val(m)%nz_data
     allocate(tmp_val2(CS%Ref_val(m)%nz_data))
     if (CS%id_sp_tendency(m) > 0) then
@@ -1061,13 +1075,30 @@ subroutine apply_ALE_sponge(h, tv, dt, G, GV, US, CS, Time)
         call remapping_core_h(CS%remap_cs, nz_data, CS%Ref_dz%p(1:nz_data,c), tmp_val2, &
              CS%nz, dz_col, tmp_val1)
       endif
+      ! Retain the exact profile immediately before the native operation.
+      if (thermal_id > 0) old_column(1:nz) = CS%var(m)%p(i,j,1:nz)
       !Backward Euler method
       if (CS%id_sp_tendency(m) > 0) tmp(i,j,1:nz) = CS%var(m)%p(i,j,1:nz)
       CS%var(m)%p(i,j,1:nz) = I1pdamp * (CS%var(m)%p(i,j,1:nz) + tmp_val1(1:nz) * damp)
+      if (thermal_id > 0) then
+        do k=1,nz
+          content_change(i,j) = content_change(i,j)+h(i,j,k)*(CS%var(m)%p(i,j,k)-old_column(k))
+        enddo
+      endif
       if (CS%id_sp_tendency(m) > 0) &
            tmp(i,j,1:CS%nz) = Idt*(CS%var(m)%p(i,j,1:nz) - tmp(i,j,1:nz))
     enddo
 
+    if (thermal_id > 0) then
+      ! Post physical units explicitly: init does not receive GV or tv, while
+      ! conversion here uses the actual native thickness and heat capacity.
+      flux_conversion = Idt*GV%H_to_RZ*tv%C_p*US%QRZ_T_to_W_m2
+      if (trim(CS%Ref_val(m)%name) == 'salt') &
+        flux_conversion = Idt*GV%H_to_RZ*0.001*US%S_to_ppt*US%RZ_T_to_kg_m2s
+      content_change(:,:) = content_change(:,:)*flux_conversion
+      call post_data(thermal_id, content_change, CS%diag)
+      deallocate(content_change)
+    endif
     if (CS%id_sp_tendency(m) > 0)  then
       call post_data(CS%id_sp_tendency(m), tmp, CS%diag)
       deallocate(tmp)

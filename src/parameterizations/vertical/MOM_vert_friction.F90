@@ -24,6 +24,7 @@ use MOM_open_boundary, only : ocean_OBC_type, OBC_NONE, OBC_DIRECTION_E
 use MOM_open_boundary, only : OBC_DIRECTION_W, OBC_DIRECTION_N, OBC_DIRECTION_S
 use MOM_PointAccel,    only : write_u_accel, write_v_accel, PointAccel_init
 use MOM_PointAccel,    only : PointAccel_CS
+use MOM_shelf_front_audit, only: front_limit
 use MOM_time_manager,  only : time_type, time_minus_signed
 use MOM_unit_scaling,  only : unit_scale_type
 use MOM_variables,     only : thermo_var_ptrs, vertvisc_type
@@ -2575,6 +2576,7 @@ subroutine vertvisc_limit_vel(u, v, h, ADp, CDp, forces, visc, dt, G, GV, US, CS
   Isq = G%IscB ; Ieq = G%IecB ; Jsq = G%JscB ; Jeq = G%JecB
 
   H_report = 3.0 * GV%Angstrom_H
+  call front_limit(G,GV,US,h,u,v,CS%h_u,CS%h_v,dt,.false.)
 
   if (len_trim(CS%u_trunc_file) > 0) then
     do_any_write = .false.
@@ -2705,6 +2707,7 @@ subroutine vertvisc_limit_vel(u, v, h, ADp, CDp, forces, visc, dt, G, GV, US, CS
     enddo ; enddo ; enddo
   endif
 
+  call front_limit(G,GV,US,h,u,v,CS%h_u,CS%h_v,dt,.true.)
 end subroutine vertvisc_limit_vel
 
 

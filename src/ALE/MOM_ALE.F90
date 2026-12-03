@@ -362,10 +362,19 @@ subroutine ALE_set_extrap_boundaries( param_file, CS)
   type(ALE_CS),            pointer    :: CS         !< Module control structure
 
   logical :: remap_boundary_extrap
+  logical :: enable_bugs !< Default answer-preservation policy.
+  logical :: velocity_boundary_extrap_bug !< Retain the initialization policy for velocity.
+  call get_param(param_file, "MOM_ALE", "ENABLE_BUGS_BY_DEFAULT", enable_bugs, &
+                 default=.true., do_not_log=.true.)
+  call get_param(param_file, "MOM_ALE", "VELOCITY_REMAP_BOUNDARY_EXTRAP_BUG", velocity_boundary_extrap_bug, &
+                 "If true, recover a bug that velocity remapping retains INIT_BOUNDARY_EXTRAP "//&
+                 "after initialization instead of adopting REMAP_BOUNDARY_EXTRAP.", default=enable_bugs)
   call get_param(param_file, "MOM_ALE", "REMAP_BOUNDARY_EXTRAP", remap_boundary_extrap, &
                  "If true, values at the interfaces of boundary cells are "//&
                  "extrapolated instead of piecewise constant", default=.false.)
   call remapping_set_param(CS%remapCS, boundary_extrapolation=remap_boundary_extrap)
+  if (.not.velocity_boundary_extrap_bug) &
+    call remapping_set_param(CS%vel_remapCS, boundary_extrapolation=remap_boundary_extrap)
 end subroutine ALE_set_extrap_boundaries
 
 !> Sets the remapping algorithm to that of OM4

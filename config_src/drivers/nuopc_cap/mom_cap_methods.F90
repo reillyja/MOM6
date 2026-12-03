@@ -5,6 +5,8 @@
 !> Contains import/export methods for CMEPS.
 module MOM_cap_methods
 
+use, intrinsic :: ieee_arithmetic, only: ieee_is_finite
+
 use ESMF,                      only: ESMF_Clock, ESMF_ClockGet, ESMF_time, ESMF_TimeGet
 use ESMF,                      only: ESMF_TimeInterval, ESMF_TimeIntervalGet
 use ESMF,                      only: ESMF_State, ESMF_StateGet
@@ -21,9 +23,15 @@ use ESMF,                      only: ESMF_TYPEKIND_R8, ESMF_FIELDSTATUS_COMPLETE
 use ESMF,                      only: ESMF_FieldStatus_Flag, ESMF_LOGMSG_ERROR, ESMF_FAILURE, ESMF_MAXSTR
 use ESMF,                      only: operator(/=), operator(==)
 use MOM_ocean_model_nuopc,     only: ocean_public_type, ocean_state_type
+use MOM_ocean_model_nuopc,     only: query_icesheet_basal_melt_rate
+use MOM_ocean_model_nuopc,     only: query_icesheet_thermodynamic_forcing
+use MOM_ocean_model_nuopc,     only: update_ice_shelf_load_from_glc
 use MOM_surface_forcing_nuopc, only: ice_ocean_boundary_type
 use MOM_grid,                  only: ocean_grid_type
 use MOM_domains,               only: pass_var
+use MOM_coms,                  only: min_across_PEs, max_across_PEs, any_across_PEs, sum_across_PEs
+use MOM_error_handler,         only: is_root_pe
+use MOM_io,                    only: stdout
 use MOM_coupler_types,         only: coupler_2d_bc_type
 use mpp_domains_mod,           only: mpp_get_compute_domain
 
@@ -38,6 +46,7 @@ implicit none ; private
 
 ! Public member functions
 public :: mom_set_geomtype
+public :: mom_set_coupling_status_interval
 public :: mom_import
 public :: mom_export
 public :: state_diagnose
@@ -58,6 +67,9 @@ end interface
 
 integer                  :: import_cnt = 0!< used to skip using the import state
                                           !! at the first count for cesm
+integer                  :: coupling_status_interval = 0 !< Periodic coupling summary cadence; zero disables.
+integer                  :: coupling_import_status_count = 0
+integer                  :: coupling_export_status_count = 0
 type(ESMF_GeomType_Flag) :: geomtype      !< SMF type describing type of
                                           !! geometry (mesh or grid)
 
@@ -80,18 +92,53 @@ subroutine mom_set_geomtype(geomtype_in)
 
 end subroutine mom_set_geomtype
 
+!> Sets the cadence for informational coupling summaries. Contract validation
+!! and fatal error reporting remain active on every exchange.
+subroutine mom_set_coupling_status_interval(interval)
+  integer, intent(in) :: interval !< Coupling calls between summaries; zero disables periodic output.
+
+  coupling_status_interval = max(0, interval)
+end subroutine mom_set_coupling_status_interval
+
+!> Returns true for the first call and at the configured periodic cadence.
+logical function coupling_status_due(counter)
+  integer, intent(inout) :: counter
+
+  counter = counter + 1
+  coupling_status_due = (counter == 1)
+  if (coupling_status_interval > 0) then
+    coupling_status_due = coupling_status_due .or. (mod(counter, coupling_status_interval) == 0)
+  endif
+end function coupling_status_due
+
 !> This function has a few purposes:
 !! (1) it imports surface fluxes using data from the mediator; and
 !! (2) it can apply restoring in SST and SSS.
 !! (3) it can convert imported stokes drift components to zero if they are missing.
 !! (4) optional: if atm_fields is provided, it imports and sets the fields in atm_fields required
 !! for the calculation of coupled generic tracer fluxes
-subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary, &
-                      set_missing_stks_to_zero, atm_fields, rc)
+subroutine mom_import(ocean_public, ocean_state, ocean_grid, importState, ice_ocean_boundary, &
+                      set_missing_stks_to_zero, zero_missing_imports, glc2ocn_geometry_coupling, &
+                      glc_fraction_threshold, glc_load_fraction_threshold, glc_continuous_floating_load, &
+                      glc_fraction_tolerance, &
+                      glc_cavity_min_depth_m, &
+                      glc_startup_load_tolerance_kg_m2, glc_allow_restart_load_transition, glc_load_contract, &
+                      atm_fields, rc, cartesian_geometry)
   type(ocean_public_type)       , intent(in)    :: ocean_public             !< Ocean surface state
+  type(ocean_state_type)        , intent(inout) :: ocean_state              !< Ocean internal state
   type(ocean_grid_type)         , intent(in)    :: ocean_grid               !< Ocean model grid
   logical                       , intent(in)    :: set_missing_stks_to_zero !< If true, set
                                                                             !! missing stokes drift to zero
+  logical                       , intent(in)    :: zero_missing_imports !< If true, zero absent surface forcing.
+  logical                       , intent(in)    :: glc2ocn_geometry_coupling !< Require and apply GLC geometry.
+  real(ESMF_KIND_R8)            , intent(in)    :: glc_fraction_threshold !< Floating melt threshold [nondim].
+  real(ESMF_KIND_R8)            , intent(in)    :: glc_load_fraction_threshold !< Load threshold [nondim].
+  logical                       , intent(in)    :: glc_continuous_floating_load !< Use remapped floating load.
+  real(ESMF_KIND_R8)            , intent(in)    :: glc_fraction_tolerance !< Fraction tolerance [nondim].
+  real(ESMF_KIND_R8)            , intent(in)    :: glc_cavity_min_depth_m !< Minimum cavity gap [m].
+  real(ESMF_KIND_R8)            , intent(in)    :: glc_startup_load_tolerance_kg_m2 !< Load tolerance [kg m-2].
+  logical                       , intent(in)    :: glc_allow_restart_load_transition !< Permit restart load change.
+  character(len=*), intent(in) :: glc_load_contract !< legacy, floating_only or all_ice.
   type(ESMF_State)              , intent(inout) :: importState              !< incoming data from mediator
   type(ice_ocean_boundary_type) , intent(inout) :: ice_ocean_boundary       !< Ocean boundary forcing
   type(coupler_2d_bc_type), optional, intent(inout) :: atm_fields           !< If present, this type
@@ -101,12 +148,33 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
                                                                             !! tracer fluxes.
   integer                       , intent(inout) :: rc                       !< Return code
 
+  logical, optional, intent(in) :: cartesian_geometry !< Opt-in physical Cartesian coupling.
+
   ! Local Variables
+  integer :: roundoff_cells !< Number of auxiliary floating-load corrections [count].
+  real(ESMF_KIND_R8) :: roundoff_max, roundoff_sum !< Maximum and summed correction [m].
+  real(ESMF_KIND_R8), parameter :: roundoff_relative_limit = 1.0e-10_ESMF_KIND_R8 !< [nondim].
   integer                         :: i, j, ib, ig, jg, n
   integer                         :: isc, iec, jsc, jec
   integer                         :: esmf_ind
   integer                         :: nsc ! number of stokes drift components
   character(len=128)              :: fldname
+  type(ESMF_StateItem_Flag)       :: item_flag_thickness
+  type(ESMF_StateItem_Flag)       :: item_flag_base
+  type(ESMF_StateItem_Flag)       :: item_flag_fraction
+  type(ESMF_StateItem_Flag)       :: item_flag_floating_load
+  type(ESMF_StateItem_Flag)       :: item_flag_bed
+  type(ESMF_StateItem_Flag)       :: item_flag_grounded
+  integer                         :: loaded_cells, floating_cells
+  logical                         :: write_coupling_status
+  real(ESMF_KIND_R8), allocatable :: glc_thickness(:,:)
+  real(ESMF_KIND_R8), allocatable :: glc_base(:,:)
+  real(ESMF_KIND_R8), allocatable :: glc_fraction(:,:)
+  real(ESMF_KIND_R8), allocatable :: glc_rule_support(:,:) !< Full-cell support [nondim].
+  real(ESMF_KIND_R8), allocatable :: glc_floating_load(:,:)
+  real(ESMF_KIND_R8), allocatable :: glc_total_load(:,:) !< Total ice load [m].
+  real(ESMF_KIND_R8), allocatable :: glc_bed(:,:)
+  real(ESMF_KIND_R8), allocatable :: glc_grounded(:,:)
   real(ESMF_KIND_R8), allocatable :: taux(:,:)
   real(ESMF_KIND_R8), allocatable :: tauy(:,:)
   real(ESMF_KIND_R8), allocatable :: stkx(:,:,:)
@@ -117,6 +185,11 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
   integer                         :: field_index
 
   rc = ESMF_SUCCESS
+  write_coupling_status = coupling_status_due(coupling_import_status_count)
+
+  if (write_coupling_status .and. is_root_pe()) then
+    write(stdout,'(a,l1)') 'MOM6_NUOPC import: glc2ocn_geometry_coupling=', glc2ocn_geometry_coupling
+  endif
 
   ! -------
   ! import_cnt is used to skip using the import state at the first count for cesm
@@ -124,6 +197,134 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
 
   ! The following are global indices without halos
   call mpp_get_compute_domain(ocean_public%domain, isc, iec, jsc, jec)
+
+  if (glc2ocn_geometry_coupling) then
+    call ESMF_StateGet(importState, 'IceSheetThickness', item_flag_thickness, rc=rc)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    call ESMF_StateGet(importState, 'IceSheetBaseElevation', item_flag_base, rc=rc)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    call ESMF_StateGet(importState, 'IceSheetFloatingFraction', item_flag_fraction, rc=rc)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    call ESMF_StateGet(importState, 'IceSheetFloatingLoadThickness', item_flag_floating_load, rc=rc)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    call ESMF_StateGet(importState, 'IceSheetBedElevation', item_flag_bed, rc=rc)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    call ESMF_StateGet(importState, 'IceSheetGroundedFraction', item_flag_grounded, rc=rc)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    if ((item_flag_thickness == ESMF_STATEITEM_NOTFOUND) .or. &
+        (item_flag_base == ESMF_STATEITEM_NOTFOUND) .or. &
+        (item_flag_fraction == ESMF_STATEITEM_NOTFOUND) .or. &
+        (item_flag_floating_load == ESMF_STATEITEM_NOTFOUND) .or. &
+        (item_flag_bed == ESMF_STATEITEM_NOTFOUND) .or. &
+        (item_flag_grounded == ESMF_STATEITEM_NOTFOUND)) then
+      rc = ESMF_FAILURE
+      call ESMF_LogWrite('mom_import: GLC geometry coupling requires all six IceSheet geometry fields', &
+                         ESMF_LOGMSG_ERROR)
+      return
+    endif
+
+    allocate(glc_thickness(isc:iec,jsc:jec), source=0.0_ESMF_KIND_R8)
+    allocate(glc_base(isc:iec,jsc:jec), source=0.0_ESMF_KIND_R8)
+    allocate(glc_fraction(isc:iec,jsc:jec), source=0.0_ESMF_KIND_R8)
+    allocate(glc_rule_support(isc:iec,jsc:jec), source=0.0_ESMF_KIND_R8)
+    call state_getimport(importState, 'IceSheetMeltRuleEligibility', isc, iec, jsc, jec, &
+                         glc_rule_support, rc=rc)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    allocate(glc_floating_load(isc:iec,jsc:jec), source=0.0_ESMF_KIND_R8)
+    allocate(glc_bed(isc:iec,jsc:jec), source=0.0_ESMF_KIND_R8)
+    allocate(glc_grounded(isc:iec,jsc:jec), source=0.0_ESMF_KIND_R8)
+    call state_getimport(importState, 'IceSheetThickness', isc, iec, jsc, jec, glc_thickness, rc=rc)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    call state_getimport(importState, 'IceSheetBaseElevation', isc, iec, jsc, jec, glc_base, rc=rc)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    call state_getimport(importState, 'IceSheetFloatingFraction', isc, iec, jsc, jec, glc_fraction, rc=rc)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    call state_getimport(importState, 'IceSheetFloatingLoadThickness', isc, iec, jsc, jec, &
+                         glc_floating_load, rc=rc)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    call state_getimport(importState, 'IceSheetBedElevation', isc, iec, jsc, jec, glc_bed, rc=rc)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    call state_getimport(importState, 'IceSheetGroundedFraction', isc, iec, jsc, jec, glc_grounded, rc=rc)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    allocate(glc_total_load(isc:iec,jsc:jec), source=0.0_ESMF_KIND_R8)
+    if (trim(glc_load_contract) == "all_ice") then
+      call state_getimport(importState, 'IceSheetTotalLoadThickness', isc, iec, jsc, jec, glc_total_load, rc=rc)
+      if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    endif
+    if (present(cartesian_geometry)) then
+      if (cartesian_geometry) then
+        ! Cartesian polygon intersections can leave tiny negative weights at
+        ! coincident edges. Bound corrections before the strict load validators.
+        ! The incoming support and all thermodynamic fluxes remain untouched.
+        roundoff_cells = 0 ; roundoff_max = 0.0_ESMF_KIND_R8 ; roundoff_sum = 0.0_ESMF_KIND_R8
+        do j=jsc,jec ; do i=isc,iec
+          if (.not. ieee_is_finite(glc_floating_load(i,j))) cycle
+          if (.not. ieee_is_finite(glc_thickness(i,j))) cycle
+          if (glc_floating_load(i,j) >= 0.0_ESMF_KIND_R8) cycle
+          if (glc_floating_load(i,j) < -min(glc_fraction_tolerance,roundoff_relative_limit) * &
+              max(1.0_ESMF_KIND_R8,glc_thickness(i,j))) cycle
+          roundoff_cells = roundoff_cells+1
+          roundoff_max = max(roundoff_max,-glc_floating_load(i,j))
+          roundoff_sum = roundoff_sum-glc_floating_load(i,j)
+          glc_floating_load(i,j) = 0.0_ESMF_KIND_R8
+        enddo ; enddo
+        call sum_across_PEs(roundoff_cells)
+        call max_across_PEs(roundoff_max)
+        call sum_across_PEs(roundoff_sum)
+        if (roundoff_cells > 0 .and. is_root_pe()) then
+          write(stdout,'(a,i0,2(a,es24.16))') 'GLC_FLOATING_LOAD_ROUNDOFF cells=',roundoff_cells, &
+              ' maximum_delta_m=',roundoff_max,' sum_delta_m=',roundoff_sum
+        endif
+      endif
+    endif
+    call validate_glc_geometry_import(glc_thickness, glc_base, glc_fraction, glc_floating_load, glc_bed, &
+                                      glc_grounded, glc_fraction_tolerance, write_coupling_status, rc)
+    if (rc /= ESMF_SUCCESS) return
+    call update_ice_shelf_load_from_glc(ocean_state, glc_thickness, glc_base, glc_fraction, &
+         glc_floating_load, glc_bed, glc_grounded, isc, iec, jsc, jec, glc_fraction_threshold, &
+         glc_load_fraction_threshold, glc_continuous_floating_load, glc_fraction_tolerance, &
+         glc_cavity_min_depth_m, &
+         glc_startup_load_tolerance_kg_m2, &
+         glc_allow_restart_load_transition, loaded_cells, floating_cells, glc_total_load, &
+         glc_load_contract, glc_rule_support)
+    if (write_coupling_status) then
+      call sum_across_PEs(loaded_cells)
+      call sum_across_PEs(floating_cells)
+    endif
+    if (write_coupling_status .and. is_root_pe()) then
+      write(stdout,'(a,i0,a,i0)') 'MOM6_NUOPC GLC load update: loaded_cells=', loaded_cells, &
+                                  ' floating_melt_cells=', floating_cells
+    endif
+    deallocate(glc_thickness, glc_base, glc_fraction, glc_bed, glc_grounded)
+    deallocate(glc_rule_support, glc_floating_load, glc_total_load)
+  endif
+
+  if (zero_missing_imports) then
+    ice_ocean_boundary%p(:,:) = 0._ESMF_KIND_R8
+    ice_ocean_boundary%sw_flux_nir_dir(:,:) = 0._ESMF_KIND_R8
+    ice_ocean_boundary%sw_flux_nir_dif(:,:) = 0._ESMF_KIND_R8
+    ice_ocean_boundary%sw_flux_vis_dir(:,:) = 0._ESMF_KIND_R8
+    ice_ocean_boundary%sw_flux_vis_dif(:,:) = 0._ESMF_KIND_R8
+    ice_ocean_boundary%lw_flux(:,:) = 0._ESMF_KIND_R8
+    ice_ocean_boundary%u_flux(:,:) = 0._ESMF_KIND_R8
+    ice_ocean_boundary%v_flux(:,:) = 0._ESMF_KIND_R8
+    ice_ocean_boundary%t_flux(:,:) = 0._ESMF_KIND_R8
+    ice_ocean_boundary%q_flux(:,:) = 0._ESMF_KIND_R8
+    ice_ocean_boundary%lprec(:,:) = 0._ESMF_KIND_R8
+    ice_ocean_boundary%fprec(:,:) = 0._ESMF_KIND_R8
+    ice_ocean_boundary%lrunoff(:,:) = 0._ESMF_KIND_R8
+    ice_ocean_boundary%frunoff(:,:) = 0._ESMF_KIND_R8
+    if (associated(ice_ocean_boundary%lrunoff_glc)) ice_ocean_boundary%lrunoff_glc(:,:) = 0._ESMF_KIND_R8
+    if (associated(ice_ocean_boundary%frunoff_glc)) ice_ocean_boundary%frunoff_glc(:,:) = 0._ESMF_KIND_R8
+    if (associated(ice_ocean_boundary%hrain)) ice_ocean_boundary%hrain(:,:) = 0._ESMF_KIND_R8
+    if (associated(ice_ocean_boundary%hsnow)) ice_ocean_boundary%hsnow(:,:) = 0._ESMF_KIND_R8
+    if (associated(ice_ocean_boundary%hrofl)) ice_ocean_boundary%hrofl(:,:) = 0._ESMF_KIND_R8
+    if (associated(ice_ocean_boundary%hrofi)) ice_ocean_boundary%hrofi(:,:) = 0._ESMF_KIND_R8
+    if (associated(ice_ocean_boundary%hrofl_glc)) ice_ocean_boundary%hrofl_glc(:,:) = 0._ESMF_KIND_R8
+    if (associated(ice_ocean_boundary%hrofi_glc)) ice_ocean_boundary%hrofi_glc(:,:) = 0._ESMF_KIND_R8
+    if (associated(ice_ocean_boundary%hevap)) ice_ocean_boundary%hevap(:,:) = 0._ESMF_KIND_R8
+    if (associated(ice_ocean_boundary%hcond)) ice_ocean_boundary%hcond(:,:) = 0._ESMF_KIND_R8
+  endif
 
   !----
   ! surface height pressure
@@ -169,8 +370,13 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
   !----
   ! zonal and meridional surface stress
   !----
-  allocate (taux(isc:iec,jsc:jec))
-  allocate (tauy(isc:iec,jsc:jec))
+  if (zero_missing_imports) then
+    allocate (taux(isc:iec,jsc:jec), source=0._ESMF_KIND_R8)
+    allocate (tauy(isc:iec,jsc:jec), source=0._ESMF_KIND_R8)
+  else
+    allocate (taux(isc:iec,jsc:jec))
+    allocate (tauy(isc:iec,jsc:jec))
+  endif
 
   call state_getimport(importState, 'Foxx_taux', isc, iec, jsc, jec, taux, &
        areacor=med2mod_areacor, rc=rc)
@@ -590,6 +796,37 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
       deallocate(stkx,stky)
   endif
 
+  if (zero_missing_imports) then
+    call validate_import_field('Sa_pslv', ice_ocean_boundary%p, write_coupling_status, rc)
+    if (rc /= ESMF_SUCCESS) return
+    call validate_import_field('Foxx_swnet_idr', ice_ocean_boundary%sw_flux_nir_dir, write_coupling_status, rc)
+    if (rc /= ESMF_SUCCESS) return
+    call validate_import_field('Foxx_swnet_idf', ice_ocean_boundary%sw_flux_nir_dif, write_coupling_status, rc)
+    if (rc /= ESMF_SUCCESS) return
+    call validate_import_field('Foxx_swnet_vdr', ice_ocean_boundary%sw_flux_vis_dir, write_coupling_status, rc)
+    if (rc /= ESMF_SUCCESS) return
+    call validate_import_field('Foxx_swnet_vdf', ice_ocean_boundary%sw_flux_vis_dif, write_coupling_status, rc)
+    if (rc /= ESMF_SUCCESS) return
+    call validate_import_field('Foxx_lwnet', ice_ocean_boundary%lw_flux, write_coupling_status, rc)
+    if (rc /= ESMF_SUCCESS) return
+    call validate_import_field('Foxx_taux', ice_ocean_boundary%u_flux, write_coupling_status, rc)
+    if (rc /= ESMF_SUCCESS) return
+    call validate_import_field('Foxx_tauy', ice_ocean_boundary%v_flux, write_coupling_status, rc)
+    if (rc /= ESMF_SUCCESS) return
+    call validate_import_field('Foxx_sen', ice_ocean_boundary%t_flux, write_coupling_status, rc)
+    if (rc /= ESMF_SUCCESS) return
+    call validate_import_field('Foxx_evap', ice_ocean_boundary%q_flux, write_coupling_status, rc)
+    if (rc /= ESMF_SUCCESS) return
+    call validate_import_field('Faxa_rain', ice_ocean_boundary%lprec, write_coupling_status, rc)
+    if (rc /= ESMF_SUCCESS) return
+    call validate_import_field('Faxa_snow', ice_ocean_boundary%fprec, write_coupling_status, rc)
+    if (rc /= ESMF_SUCCESS) return
+    call validate_import_field('Foxx_rofl', ice_ocean_boundary%lrunoff, write_coupling_status, rc)
+    if (rc /= ESMF_SUCCESS) return
+    call validate_import_field('Foxx_rofi', ice_ocean_boundary%frunoff, write_coupling_status, rc)
+    if (rc /= ESMF_SUCCESS) return
+  endif
+
   !---
   ! Tracer flux fields for generic tracers
   !---
@@ -634,13 +871,130 @@ subroutine mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,
 
 end subroutine mom_import
 
+!> Validates the complete remapped GLC geometry contract before changing MOM6 state.
+subroutine validate_glc_geometry_import(thickness, base_elevation, floating_fraction, floating_load, bed_elevation, &
+                                        grounded_fraction, fraction_tolerance, write_summary, rc)
+  real(ESMF_KIND_R8), intent(in) :: thickness(:,:) !< Ice thickness [m].
+  real(ESMF_KIND_R8), intent(in) :: base_elevation(:,:) !< Ice base elevation [m].
+  real(ESMF_KIND_R8), intent(in) :: floating_fraction(:,:) !< Floating fraction [nondim].
+  real(ESMF_KIND_R8), intent(in) :: floating_load(:,:) !< Floating ice load-equivalent thickness [m].
+  real(ESMF_KIND_R8), intent(in) :: bed_elevation(:,:) !< Bed elevation [m].
+  real(ESMF_KIND_R8), intent(in) :: grounded_fraction(:,:) !< Grounded fraction [nondim].
+  real(ESMF_KIND_R8), intent(in) :: fraction_tolerance !< Allowed remapping overshoot [nondim].
+  logical, intent(in) :: write_summary !< Write global range and cell-count diagnostics.
+  integer, intent(out) :: rc !< ESMF return code.
+
+  character(len=512) :: message
+  integer :: ice_cells
+  logical :: has_invalid
+  real(ESMF_KIND_R8), parameter :: missing_limit = 1.0e29_ESMF_KIND_R8 !< Missing-value threshold [A].
+  real(ESMF_KIND_R8), parameter :: maximum_thickness = 1.0e5_ESMF_KIND_R8 !< Physical guard [m].
+  real(ESMF_KIND_R8), parameter :: maximum_elevation = 1.0e7_ESMF_KIND_R8 !< Physical guard [m].
+  real(ESMF_KIND_R8) :: fraction_max, fraction_min
+  real(ESMF_KIND_R8) :: thickness_max, thickness_min
+
+  rc = ESMF_SUCCESS
+  has_invalid = any(.not. ieee_is_finite(thickness))
+  has_invalid = has_invalid .or. any(.not. ieee_is_finite(base_elevation))
+  has_invalid = has_invalid .or. any(.not. ieee_is_finite(bed_elevation))
+  has_invalid = has_invalid .or. any(.not. ieee_is_finite(floating_fraction))
+  has_invalid = has_invalid .or. any(.not. ieee_is_finite(floating_load))
+  has_invalid = has_invalid .or. any(.not. ieee_is_finite(grounded_fraction))
+  has_invalid = has_invalid .or. any(abs(thickness) >= missing_limit)
+  has_invalid = has_invalid .or. any(abs(base_elevation) >= missing_limit)
+  has_invalid = has_invalid .or. any(abs(bed_elevation) >= missing_limit)
+  has_invalid = has_invalid .or. any(abs(floating_load) >= missing_limit)
+  has_invalid = has_invalid .or. any(thickness < 0.0_ESMF_KIND_R8)
+  has_invalid = has_invalid .or. any(thickness > maximum_thickness)
+  has_invalid = has_invalid .or. any(floating_load < 0.0_ESMF_KIND_R8)
+  has_invalid = has_invalid .or. &
+                any(floating_load > thickness + fraction_tolerance * max(1.0_ESMF_KIND_R8, thickness))
+  has_invalid = has_invalid .or. any(abs(base_elevation) > maximum_elevation)
+  has_invalid = has_invalid .or. any(abs(bed_elevation) > maximum_elevation)
+  has_invalid = has_invalid .or. any(floating_fraction < -fraction_tolerance)
+  has_invalid = has_invalid .or. any(grounded_fraction < -fraction_tolerance)
+  has_invalid = has_invalid .or. any(floating_fraction > 1.0_ESMF_KIND_R8 + fraction_tolerance)
+  has_invalid = has_invalid .or. any(grounded_fraction > 1.0_ESMF_KIND_R8 + fraction_tolerance)
+  has_invalid = has_invalid .or. &
+                any(floating_fraction + grounded_fraction > 1.0_ESMF_KIND_R8 + fraction_tolerance)
+  if (any_across_PEs(has_invalid)) then
+    rc = ESMF_FAILURE
+    call ESMF_LogWrite('mom_import: invalid, missing, or non-finite GLC geometry values', ESMF_LOGMSG_ERROR)
+    write(message,'(a,2es24.15)') 'GLC_INVALID thickness min/max=', minval(thickness), maxval(thickness)
+    call ESMF_LogWrite(trim(message), ESMF_LOGMSG_ERROR)
+    write(message,'(a,2es24.15)') 'GLC_INVALID base_elevation min/max=', minval(base_elevation), maxval(base_elevation)
+    call ESMF_LogWrite(trim(message), ESMF_LOGMSG_ERROR)
+    write(message,'(a,2es24.15)') 'GLC_INVALID bed_elevation min/max=', minval(bed_elevation), maxval(bed_elevation)
+    call ESMF_LogWrite(trim(message), ESMF_LOGMSG_ERROR)
+    write(message,'(a,2es24.15)') 'GLC_INVALID floating_fraction min/max=', minval(floating_fraction), maxval(floating_fraction)
+    call ESMF_LogWrite(trim(message), ESMF_LOGMSG_ERROR)
+    write(message,'(a,2es24.15)') 'GLC_INVALID floating_load min/max=', minval(floating_load), maxval(floating_load)
+    call ESMF_LogWrite(trim(message), ESMF_LOGMSG_ERROR)
+    write(message,'(a,2es24.15)') 'GLC_INVALID grounded_fraction min/max=', minval(grounded_fraction), maxval(grounded_fraction)
+    call ESMF_LogWrite(trim(message), ESMF_LOGMSG_ERROR)
+    return
+  endif
+
+  if (write_summary) then
+    thickness_min = minval(thickness) ; thickness_max = maxval(thickness)
+    fraction_min = minval(floating_fraction + grounded_fraction)
+    fraction_max = maxval(floating_fraction + grounded_fraction)
+    ice_cells = count((floating_fraction + grounded_fraction) > 0.0_ESMF_KIND_R8)
+    call min_across_PEs(thickness_min) ; call max_across_PEs(thickness_max)
+    call min_across_PEs(fraction_min) ; call max_across_PEs(fraction_max)
+    call sum_across_PEs(ice_cells)
+    if (is_root_pe()) then
+      write(message,'(a,2(es14.6,a),2(es14.6,a),i0)') &
+        'MOM6_NUOPC GLC geometry: thickness=[', thickness_min, ',', thickness_max, &
+        '] total_fraction=[', fraction_min, ',', fraction_max, '] ice_cells=', ice_cells
+      call ESMF_LogWrite(trim(message), ESMF_LOGMSG_INFO)
+      write(stdout,'(a)') trim(message)
+    endif
+  endif
+end subroutine validate_glc_geometry_import
+
+!> Rejects non-finite and missing-value sentinels in imported surface fields.
+subroutine validate_import_field(name, field, write_summary, rc)
+  character(len=*), intent(in) :: name !< Coupling field name.
+  real(ESMF_KIND_R8), intent(in) :: field(:,:) !< Imported field values [A].
+  logical, intent(in) :: write_summary !< Write global range diagnostics.
+  integer, intent(out) :: rc !< ESMF return code.
+
+  character(len=256) :: message
+  logical :: has_invalid
+  real(ESMF_KIND_R8), parameter :: missing_limit = 1.0e29_ESMF_KIND_R8 !< Missing-value threshold [A].
+  real(ESMF_KIND_R8) :: field_max, field_min
+
+  rc = ESMF_SUCCESS
+  has_invalid = any(.not. ieee_is_finite(field))
+  has_invalid = has_invalid .or. any(abs(field) >= missing_limit)
+  if (any_across_PEs(has_invalid)) then
+    call ESMF_LogSetError(ESMF_RC_VAL_OUTOFRANGE, &
+         msg='MOM_cap: invalid or missing values in import '//trim(name), &
+         line=__LINE__, file=__FILE__, rcToReturn=rc)
+    return
+  endif
+
+  if (write_summary) then
+    field_min = minval(field) ; field_max = maxval(field)
+    call min_across_PEs(field_min) ; call max_across_PEs(field_max)
+    if (is_root_pe()) then
+      write(message,'(a,a,a,es24.16,a,es24.16)') &
+           'MOM_cap: import ', trim(name), ' min=', field_min, ' max=', field_max
+      call ESMF_LogWrite(trim(message), ESMF_LOGMSG_INFO)
+    endif
+  endif
+end subroutine validate_import_field
+
 !> Maps outgoing ocean data to ESMF State
-subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock, rc)
+subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock, &
+                      cell_area_normalized_basal_flux, rc)
   type(ocean_public_type) , intent(in)    :: ocean_public !< Ocean surface state
   type(ocean_grid_type)   , intent(in)    :: ocean_grid   !< Ocean model grid
   type(ocean_state_type)  , pointer       :: ocean_state  !< Ocean state
   type(ESMF_State)        , intent(inout) :: exportState  !< outgoing data
   type(ESMF_Clock)        , intent(in)    :: clock        !< ESMF clock
+  logical                 , intent(in)    :: cell_area_normalized_basal_flux !< Normalize basal fluxes by cell area.
   integer                 , intent(inout) :: rc           !< Return code
 
   ! Local variables
@@ -650,6 +1004,9 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
   integer                         :: iglob, jglob         ! indices
   integer                         :: n
   integer                         :: icount
+  integer                         :: active_melt_cells, zeroed_melt_cells, clamped_melt_cells
+  integer                         :: active_thermo_cells
+  logical                         :: write_coupling_status
   real                            :: slp_L, slp_R, slp_C
   real                            :: slope, u_min, u_max
   integer                         :: day, secs
@@ -657,8 +1014,15 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
   integer                         :: dt_int
   real                            :: inv_dt_int  !< The inverse of coupling time interval in s-1.
   type(ESMF_StateItem_Flag)       :: itemFlag
+  type(ESMF_StateItem_Flag)       :: item_flag_mass, item_flag_heat
+  type(ESMF_StateItem_Flag)       :: item_flag_salt, item_flag_temp
   real(ESMF_KIND_R8), allocatable :: omask(:,:)
   real(ESMF_KIND_R8), allocatable :: melt_potential(:,:)
+  real(ESMF_KIND_R8), allocatable :: ice_sheet_basal_melt_rate(:,:)
+  real(ESMF_KIND_R8), allocatable :: basal_mass_flux(:,:)
+  real(ESMF_KIND_R8), allocatable :: basal_heat_flux(:,:)
+  real(ESMF_KIND_R8), allocatable :: basal_salt_flux(:,:)
+  real(ESMF_KIND_R8), allocatable :: interface_temperature(:,:)
   real(ESMF_KIND_R8), allocatable :: ocz(:,:), ocm(:,:)
   real(ESMF_KIND_R8), allocatable :: ocz_rot(:,:), ocm_rot(:,:)
   real(ESMF_KIND_R8), allocatable :: ssh(:,:)
@@ -667,6 +1031,7 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
   character(len=*)  , parameter   :: subname = '(mom_export)'
 
   rc = ESMF_SUCCESS
+  write_coupling_status = coupling_status_due(coupling_export_status_count)
 
   call ESMF_ClockGet( clock, timeStep=timeStep, rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
@@ -782,6 +1147,103 @@ subroutine mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock,
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   deallocate(melt_potential)
+
+  call ESMF_StateGet(exportState, 'IceSheetBasalMeltRate', itemFlag, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  if (itemFlag /= ESMF_STATEITEM_NOTFOUND) then
+    allocate(ice_sheet_basal_melt_rate(isc:iec,jsc:jec), source=0.0_ESMF_KIND_R8)
+    call query_icesheet_basal_melt_rate(ocean_state, ice_sheet_basal_melt_rate, &
+         ocean_grid%isc, ocean_grid%iec, ocean_grid%jsc, ocean_grid%jec, &
+         active_melt_cells, zeroed_melt_cells, clamped_melt_cells)
+    if (cell_area_normalized_basal_flux) then
+      do j = jsc, jec
+        jg = j + ocean_grid%jsc - jsc
+        do i = isc, iec
+          ig = i + ocean_grid%isc - isc
+          ice_sheet_basal_melt_rate(i,j) = ice_sheet_basal_melt_rate(i,j) * &
+            ocean_state%fluxes%frac_shelf_h(ig,jg)
+        enddo
+      enddo
+    endif
+    if (write_coupling_status .and. is_root_pe()) then
+      write(stdout,'(a,3(i0,a),2(es12.4,a))') &
+        'MOM6_NUOPC IceSheetBasalMeltRate (local): active=', active_melt_cells, &
+        ' zeroed=', zeroed_melt_cells, ' clamped=', clamped_melt_cells, &
+        ' min=', minval(ice_sheet_basal_melt_rate), &
+        ' max=', maxval(ice_sheet_basal_melt_rate), ' m s-1'
+    endif
+    call State_SetExport(exportState, 'IceSheetBasalMeltRate', isc, iec, jsc, jec, &
+         ice_sheet_basal_melt_rate, ocean_grid, rc=rc)
+    if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    deallocate(ice_sheet_basal_melt_rate)
+  endif
+
+  call ESMF_StateGet(exportState, 'IceSheetBasalMassFlux', item_flag_mass, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  call ESMF_StateGet(exportState, 'IceSheetBasalHeatFlux', item_flag_heat, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  call ESMF_StateGet(exportState, 'IceSheetBasalSaltFlux', item_flag_salt, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  call ESMF_StateGet(exportState, 'IceSheetInterfaceTemperature', item_flag_temp, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  if ((item_flag_mass /= ESMF_STATEITEM_NOTFOUND) .or. &
+      (item_flag_heat /= ESMF_STATEITEM_NOTFOUND) .or. &
+      (item_flag_salt /= ESMF_STATEITEM_NOTFOUND) .or. &
+      (item_flag_temp /= ESMF_STATEITEM_NOTFOUND)) then
+    allocate(basal_mass_flux(isc:iec,jsc:jec), source=0.0_ESMF_KIND_R8)
+    allocate(basal_heat_flux(isc:iec,jsc:jec), source=0.0_ESMF_KIND_R8)
+    allocate(basal_salt_flux(isc:iec,jsc:jec), source=0.0_ESMF_KIND_R8)
+    allocate(interface_temperature(isc:iec,jsc:jec), source=0.0_ESMF_KIND_R8)
+    call query_icesheet_thermodynamic_forcing(ocean_state, basal_mass_flux, basal_heat_flux, &
+         basal_salt_flux, interface_temperature, ocean_grid%isc, ocean_grid%iec, &
+         ocean_grid%jsc, ocean_grid%jec, active_thermo_cells)
+    if (cell_area_normalized_basal_flux) then
+      do j = jsc, jec
+        jg = j + ocean_grid%jsc - jsc
+        do i = isc, iec
+          ig = i + ocean_grid%isc - isc
+          basal_mass_flux(i,j) = basal_mass_flux(i,j) * ocean_state%fluxes%frac_shelf_h(ig,jg)
+          basal_heat_flux(i,j) = basal_heat_flux(i,j) * ocean_state%fluxes%frac_shelf_h(ig,jg)
+          basal_salt_flux(i,j) = basal_salt_flux(i,j) * ocean_state%fluxes%frac_shelf_h(ig,jg)
+        enddo
+      enddo
+    endif
+    if (write_coupling_status .and. is_root_pe()) then
+      write(stdout,'(a,i0,a,2(es12.4,a))') &
+        'MOM6_NUOPC IceSheetBasalMassFlux (local): active=', active_thermo_cells, &
+        ' min=', minval(basal_mass_flux), ' max=', maxval(basal_mass_flux), ' kg m-2 s-1'
+      write(stdout,'(a,i0,a,2(es12.4,a))') &
+        'MOM6_NUOPC IceSheetBasalHeatFlux (local): active=', active_thermo_cells, &
+        ' min=', minval(basal_heat_flux), ' max=', maxval(basal_heat_flux), ' W m-2'
+      write(stdout,'(a,i0,a,2(es12.4,a))') &
+        'MOM6_NUOPC IceSheetBasalSaltFlux (local): active=', active_thermo_cells, &
+        ' min=', minval(basal_salt_flux), ' max=', maxval(basal_salt_flux), ' kg m-2 s-1'
+      write(stdout,'(a,i0,a,2(es12.4,a))') &
+        'MOM6_NUOPC IceSheetInterfaceTemperature (local): active=', active_thermo_cells, &
+        ' min=', minval(interface_temperature), ' max=', maxval(interface_temperature), ' degC'
+    endif
+    if (item_flag_mass /= ESMF_STATEITEM_NOTFOUND) then
+      call State_SetExport(exportState, 'IceSheetBasalMassFlux', isc, iec, jsc, jec, &
+           basal_mass_flux, ocean_grid, rc=rc)
+      if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    endif
+    if (item_flag_heat /= ESMF_STATEITEM_NOTFOUND) then
+      call State_SetExport(exportState, 'IceSheetBasalHeatFlux', isc, iec, jsc, jec, &
+           basal_heat_flux, ocean_grid, rc=rc)
+      if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    endif
+    if (item_flag_salt /= ESMF_STATEITEM_NOTFOUND) then
+      call State_SetExport(exportState, 'IceSheetBasalSaltFlux', isc, iec, jsc, jec, &
+           basal_salt_flux, ocean_grid, rc=rc)
+      if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    endif
+    if (item_flag_temp /= ESMF_STATEITEM_NOTFOUND) then
+      call State_SetExport(exportState, 'IceSheetInterfaceTemperature', isc, iec, jsc, jec, &
+           interface_temperature, ocean_grid, rc=rc)
+      if (ChkErr(rc,__LINE__,u_FILE_u)) return
+    endif
+    deallocate(basal_mass_flux, basal_heat_flux, basal_salt_flux, interface_temperature)
+  endif
 
   ! -------
   ! Sea level

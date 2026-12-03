@@ -18,6 +18,7 @@ use MOM,                     only : extract_surface_state, allocate_surface_stat
 use MOM,                     only : get_MOM_state_elements, MOM_state_is_synchronized
 use MOM,                     only : get_ocean_stocks, step_offline
 use MOM,                     only : save_MOM_restart
+use MOM_state_initialization, only : pressure_displacement_reference
 use MOM_coms,                only : field_chksum
 use MOM_constants,           only : CELSIUS_KELVIN_OFFSET, hlf
 use MOM_diag_mediator,       only : diag_ctrl, enable_averages, disable_averaging
@@ -25,7 +26,7 @@ use MOM_diag_mediator,       only : diag_mediator_close_registration, diag_media
 use MOM_domains,             only : MOM_domain_type, domain2d, clone_MOM_domain, get_domain_extent
 use MOM_domains,             only : pass_var, pass_vector, AGRID, BGRID_NE, CGRID_NE
 use MOM_domains,             only : TO_ALL, Omit_Corners
-use MOM_error_handler,       only : MOM_error, FATAL, WARNING, is_root_pe
+use MOM_error_handler,       only : MOM_error, FATAL, WARNING, is_root_pe, MOM_mesg
 use MOM_error_handler,       only : callTree_enter, callTree_leave
 use MOM_file_parser,         only : get_param, log_version, close_param_file, param_file_type
 use MOM_forcing_type,        only : allocate_forcing_type
@@ -37,6 +38,7 @@ use MOM_forcing_type,        only : forcing_diagnostics, mech_forcing_diags
 use MOM_get_input,           only : Get_MOM_Input, directories
 use MOM_grid,                only : ocean_grid_type
 use MOM_io,                  only : close_file, file_exists, read_data, write_version_number
+use MOM_io,                  only : MOM_read_data
 use MOM_marine_ice,          only : iceberg_forces, iceberg_fluxes, marine_ice_init, marine_ice_CS
 use MOM_string_functions,    only : uppercase
 use MOM_time_manager,        only : time_type, get_time, set_time, operator(>)
@@ -53,6 +55,17 @@ use MOM_ice_shelf,           only : add_shelf_forces, ice_shelf_end, ice_shelf_s
 use MOM_ice_shelf,           only : initialize_ice_shelf_fluxes, initialize_ice_shelf_forces
 use MOM_ice_shelf,           only : adjust_ice_sheet_frazil
 use MOM_ice_shelf,           only : ice_shelf_query
+use MOM_ice_shelf,           only : update_coupled_shelf_load
+use MOM_ice_shelf,           only : query_ice_shelf_thermodynamic_forcing
+use MOM_ice_shelf,           only : set_sensitivity_exchange_support
+use MOM_ice_shelf,           only : ice_shelf_compensation_audit_enabled
+use MOM_ice_shelf,           only : apply_incremental_compensation
+use MOM_ice_shelf,           only : linear_shelf_load_enabled, prepare_linear_shelf_load
+use MOM_ice_shelf,           only : linear_shelf_diagnostic_fluxes
+use MOM_ice_shelf,           only : shelf_thermal_enabled, shelf_thermal_interval
+use MOM_ice_shelf,           only : capture_shelf_external_fluxes, begin_shelf_thermal_exchange
+use MOM,                     only : prepare_coupled_shelf_thermal
+use MOM_spatial_means,       only : global_area_integral
 use MOM_data_override,       only : data_override_init
 use MOM_coupler_types,       only : coupler_1d_bc_type, coupler_2d_bc_type
 use MOM_coupler_types,       only : coupler_type_spawn, coupler_type_write_chksums
@@ -67,7 +80,8 @@ use MOM_surface_forcing_nuopc, only : convert_IOB_to_forces, ice_ocn_bnd_type_ch
 use MOM_surface_forcing_nuopc, only : ice_ocean_boundary_type, surface_forcing_CS
 use MOM_surface_forcing_nuopc, only : forcing_save_restart
 use get_stochy_pattern_mod,  only : write_stoch_restart_ocn
-use iso_fortran_env,           only : int64
+use iso_fortran_env,           only : int64, real64
+use, intrinsic :: ieee_arithmetic, only : ieee_is_finite
 
 #include <MOM_memory.h>
 
@@ -85,6 +99,8 @@ public ocean_model_restart
 public ice_ocn_bnd_type_chksum
 public ocean_public_type_chksum
 public get_ocean_grid, query_ocean_state
+public update_ice_shelf_load_from_glc
+public query_icesheet_basal_melt_rate, query_icesheet_thermodynamic_forcing
 public get_eps_omesh
 
 !> This type is used for communication with other components via the FMS coupler.
@@ -149,6 +165,9 @@ type, public :: ocean_state_type
                               !! restart file is saved at the end of a run segment
                               !! unless Restart_control is negative.
 
+  character(len=512) :: prescribed_shelf_prefix = "" !< Diagnostic replay only; empty keeps live coupling.
+  real :: prescribed_shelf_origin_s = 0.0 !< Original experiment clock in seconds.
+  real :: prescribed_shelf_interval_s = 432000.0 !< Archived geometry interval in seconds.
   integer :: nstep = 0        !< The number of calls to update_ocean.
   logical :: use_ice_shelf    !< If true, the ice shelf model is enabled.
   logical,public :: use_waves !< If true use wave coupling.
@@ -256,6 +275,7 @@ subroutine ocean_model_init(Ocean_sfc, OS, Time_init, Time_in, gas_fields_ocn, i
   integer, optional :: inst_index !< Ensemble index provided by the cap (instead of FMS ensemble manager)
 
   ! Local variables
+  type(pressure_displacement_reference), pointer :: compensation_ref => NULL()
   real :: Rho0        ! The Boussinesq ocean density, in kg m-3.
   real :: G_Earth     ! The gravitational acceleration in m s-2.
   real :: HFrz        !< If HFrz > 0 (m), melt potential will be computed.
@@ -291,7 +311,8 @@ subroutine ocean_model_init(Ocean_sfc, OS, Time_init, Time_in, gas_fields_ocn, i
                       Time_in, offline_tracer_mode=OS%offline_tracer_mode, &
                       input_restart_file=input_restart_file, &
                       diag_ptr=OS%diag, count_calls=.true., tracer_flow_CSp=OS%tracer_flow_CSp, &
-                      waves_CSp=OS%Waves, ensemble_num=inst_index)
+                      waves_CSp=OS%Waves, ensemble_num=inst_index, &
+                      displacement_reference=compensation_ref)
   call get_MOM_state_elements(OS%MOM_CSp, G=OS%grid, GV=OS%GV, US=OS%US, C_p=OS%C_p, &
                               C_p_scaled=OS%fluxes%C_p, use_temp=use_temperature)
 
@@ -364,6 +385,12 @@ subroutine ocean_model_init(Ocean_sfc, OS, Time_init, Time_in, gas_fields_ocn, i
                  "The gravitational acceleration of the Earth.", &
                  units="m s-2", default = 9.80)
 
+  call get_param(param_file, mdl, "PRESCRIBED_SHELF_DIAGNOSTIC_PREFIX", OS%prescribed_shelf_prefix, &
+      "Nonempty selects archived geometry for ocean-response diagnostics only; empty retains evolving coupling.", &
+      default="", do_not_log=.true.)
+  call get_param(param_file, mdl, "PRESCRIBED_SHELF_DIAGNOSTIC_INTERVAL", OS%prescribed_shelf_interval_s, &
+      "Interval of the archived diagnostic shelf sequence.", units="s", default=432000.0, do_not_log=.true.)
+  OS%prescribed_shelf_origin_s = time_type_to_real(Time_init)
   call get_param(param_file, mdl, "ICE_SHELF",  OS%use_ice_shelf, &
                  "If true, enables the ice shelf model.", default=.false.)
 
@@ -401,7 +428,8 @@ subroutine ocean_model_init(Ocean_sfc, OS, Time_init, Time_in, gas_fields_ocn, i
 
   if (OS%use_ice_shelf)  then
     call initialize_ice_shelf(param_file, OS%grid, OS%Time, OS%ice_shelf_CSp, &
-                              OS%diag, Time_init, OS%dirs%output_directory)
+                              OS%diag, Time_init, OS%dirs%output_directory, &
+                              reference_vertical_grid=OS%GV, displacement_reference=compensation_ref)
     call initialize_ice_shelf_fluxes(OS%ice_shelf_CSp, OS%grid, OS%US, OS%fluxes)
     call initialize_ice_shelf_fluxes(OS%ice_shelf_CSp, OS%grid, OS%US, OS%flux_tmp)
     call initialize_ice_shelf_forces(OS%ice_shelf_CSp, OS%grid, OS%US, OS%forces)
@@ -511,6 +539,11 @@ subroutine update_ocean_model(Ice_ocean_boundary, OS, Ocean_sfc, &
   real :: dt_dyn          ! The dynamics time step [T ~> s]
   real :: dtdia           ! The diabatic time step [T ~> s]
   real :: t_elapsed_seg   ! The elapsed time in this update segment [T ~> s]
+  real :: final_mass_kg_s, final_component_sum_kg_s !< Final ocean water-source rates [kg s-1].
+  real :: final_lprec_kg_s, final_fprec_kg_s, final_vprec_kg_s !< Precipitation rates [kg s-1].
+  real :: final_evap_kg_s, final_lrunoff_kg_s, final_frunoff_kg_s !< Evaporation/runoff rates [kg s-1].
+  real :: final_lrunoff_glc_kg_s, final_frunoff_glc_kg_s !< Land-ice runoff rates [kg s-1].
+  real :: final_seaice_melt_kg_s !< Sea-ice melt rate [kg s-1].
   integer :: n, n_max, n_last_thermo
   type(time_type) :: Time2  ! A temporary time.
   logical :: thermo_does_span_coupling ! If true, thermodynamic forcing spans
@@ -564,8 +597,12 @@ subroutine update_ocean_model(Ice_ocean_boundary, OS, Ocean_sfc, &
 
     ! Add ice shelf fluxes
     if (OS%use_ice_shelf) then
-      if (do_thermo) &
-        call shelf_calc_flux(OS%sfc_state, OS%fluxes, OS%Time, dt_coupling, OS%Ice_shelf_CSp)
+      if (do_thermo) then
+        call capture_shelf_external_fluxes(OS%Ice_shelf_CSp, OS%grid, OS%fluxes)
+        call prepare_coupled_shelf_thermal(OS%MOM_CSp, OS%Ice_shelf_CSp)
+        call shelf_calc_flux(OS%sfc_state, OS%fluxes, OS%Time, &
+            shelf_thermal_interval(OS%Ice_shelf_CSp, dt_coupling), OS%Ice_shelf_CSp)
+      endif
       if (do_dyn) &
         call add_shelf_forces(OS%grid, OS%US, OS%Ice_shelf_CSp, OS%forces)
     endif
@@ -586,6 +623,8 @@ subroutine update_ocean_model(Ice_ocean_boundary, OS, Ocean_sfc, &
     call MOM_generic_tracer_fluxes_accumulate(OS%fluxes, weight) !here weight=1, just saving the current fluxes
 #endif
   else
+    if (shelf_thermal_enabled(OS%Ice_shelf_CSp)) &
+      call MOM_error(FATAL, 'mom_ocean_model_nuopc: thermal probe needs direct forcing buffer')
     OS%flux_tmp%C_p = OS%fluxes%C_p
     if (do_thermo) &
       call convert_IOB_to_fluxes(Ice_ocean_boundary, OS%flux_tmp, index_bnds, OS%Time, dt_coupling, &
@@ -617,6 +656,70 @@ subroutine update_ocean_model(Ice_ocean_boundary, OS, Ocean_sfc, &
   endif
   call set_derived_forcing_fields(OS%forces, OS%fluxes, OS%grid, OS%US, OS%GV%Rho0)
   call set_net_mass_forcing(OS%fluxes, OS%forces, OS%grid, OS%US)
+  if (OS%use_ice_shelf) then
+    if (linear_shelf_load_enabled(OS%Ice_shelf_CSp)) then
+      if (.not.OS%single_step_call .or. .not.do_dyn .or. .not.do_thermo) &
+        call MOM_error(FATAL, 'Linear shelf load requires synchronized SINGLE_STEPPING_CALL')
+      call prepare_linear_shelf_load(OS%Ice_shelf_CSp, OS%grid, OS%US, &
+          OS%forces, OS%fluxes, OS%Time, dt_coupling)
+      call begin_shelf_thermal_exchange(OS%Ice_shelf_CSp, OS%grid, OS%US, OS%Time, dt_coupling)
+    else
+      if (do_thermo) call apply_incremental_compensation(OS%Ice_shelf_CSp, OS%grid, OS%GV, OS%US, &
+          OS%forces, OS%fluxes, OS%Time, dt_coupling)
+    endif
+
+    if (ice_shelf_compensation_audit_enabled(OS%Ice_shelf_CSp) .and. &
+        .not.linear_shelf_load_enabled(OS%Ice_shelf_CSp)) then
+      if (.not. associated(OS%forces%net_mass_src)) &
+        call MOM_error(FATAL, "mom_ocean_model_nuopc.F90, update_ocean_model: final net_mass_src is absent")
+      final_mass_kg_s = global_area_integral(OS%forces%net_mass_src, OS%grid, &
+                                            unscale=OS%US%RZ_T_to_kg_m2s)
+      final_lprec_kg_s = 0.0 ; final_fprec_kg_s = 0.0 ; final_vprec_kg_s = 0.0
+      final_evap_kg_s = 0.0 ; final_lrunoff_kg_s = 0.0 ; final_frunoff_kg_s = 0.0
+      final_lrunoff_glc_kg_s = 0.0 ; final_frunoff_glc_kg_s = 0.0 ; final_seaice_melt_kg_s = 0.0
+      if (associated(OS%fluxes%lprec)) &
+        final_lprec_kg_s = global_area_integral(OS%fluxes%lprec, OS%grid, &
+                                               unscale=OS%US%RZ_T_to_kg_m2s)
+      if (associated(OS%fluxes%fprec)) &
+        final_fprec_kg_s = global_area_integral(OS%fluxes%fprec, OS%grid, &
+                                               unscale=OS%US%RZ_T_to_kg_m2s)
+      if (associated(OS%fluxes%vprec)) &
+        final_vprec_kg_s = global_area_integral(OS%fluxes%vprec, OS%grid, &
+                                               unscale=OS%US%RZ_T_to_kg_m2s)
+      if (associated(OS%fluxes%evap)) &
+        final_evap_kg_s = global_area_integral(OS%fluxes%evap, OS%grid, &
+                                              unscale=OS%US%RZ_T_to_kg_m2s)
+      if (associated(OS%fluxes%lrunoff)) &
+        final_lrunoff_kg_s = global_area_integral(OS%fluxes%lrunoff, OS%grid, &
+                                                 unscale=OS%US%RZ_T_to_kg_m2s)
+      if (associated(OS%fluxes%frunoff)) &
+        final_frunoff_kg_s = global_area_integral(OS%fluxes%frunoff, OS%grid, &
+                                                 unscale=OS%US%RZ_T_to_kg_m2s)
+      if (associated(OS%fluxes%lrunoff_glc)) &
+        final_lrunoff_glc_kg_s = global_area_integral(OS%fluxes%lrunoff_glc, OS%grid, &
+                                                     unscale=OS%US%RZ_T_to_kg_m2s)
+      if (associated(OS%fluxes%frunoff_glc)) &
+        final_frunoff_glc_kg_s = global_area_integral(OS%fluxes%frunoff_glc, OS%grid, &
+                                                     unscale=OS%US%RZ_T_to_kg_m2s)
+      if (associated(OS%fluxes%seaice_melt)) &
+        final_seaice_melt_kg_s = global_area_integral(OS%fluxes%seaice_melt, OS%grid, &
+                                                     unscale=OS%US%RZ_T_to_kg_m2s)
+      final_component_sum_kg_s = (((final_lprec_kg_s + final_fprec_kg_s) + final_vprec_kg_s) + &
+                                  (final_evap_kg_s + final_seaice_melt_kg_s)) + &
+                                 (((final_lrunoff_kg_s + final_frunoff_kg_s) + final_lrunoff_glc_kg_s) + &
+                                  final_frunoff_glc_kg_s)
+      if (is_root_pe()) then
+        write(stdout,'(a,es23.15,a,es23.15,a,es15.7)') 'Y9FINAL net_mass_kg_s=', final_mass_kg_s, &
+             ' component_sum_kg_s=', final_component_sum_kg_s, ' dt_s=', dt_coupling*OS%US%T_to_s
+        write(stdout,'(a,es23.15,a,es23.15,a,es23.15)') 'Y9FINAL lprec_kg_s=', final_lprec_kg_s, &
+             ' fprec_kg_s=', final_fprec_kg_s, ' vprec_kg_s=', final_vprec_kg_s
+        write(stdout,'(a,es23.15,a,es23.15,a,es23.15)') 'Y9FINAL evap_kg_s=', final_evap_kg_s, &
+             ' lrunoff_kg_s=', final_lrunoff_kg_s, ' frunoff_kg_s=', final_frunoff_kg_s
+        write(stdout,'(a,es23.15,a,es23.15,a,es23.15)') 'Y9FINAL lrunoff_glc_kg_s=', final_lrunoff_glc_kg_s, &
+             ' frunoff_glc_kg_s=', final_frunoff_glc_kg_s, ' seaice_melt_kg_s=', final_seaice_melt_kg_s
+      endif
+    endif
+  endif
 
   if (OS%use_waves) then
     if (OS%wave_method /= "EFACTOR") then
@@ -646,7 +749,12 @@ subroutine update_ocean_model(Ice_ocean_boundary, OS, Ocean_sfc, &
  !### What to do with these?   , start_cycle=(n==1), end_cycle=.false., cycle_length=dt_coupling)
 
   elseif (OS%single_step_call) then
-    call step_MOM(OS%forces, OS%fluxes, OS%sfc_state, Time1, dt_coupling, OS%MOM_CSp, Waves=OS%Waves)
+    if (linear_shelf_load_enabled(OS%Ice_shelf_CSp)) then
+      call step_MOM(OS%forces, OS%fluxes, OS%sfc_state, Time1, dt_coupling, OS%MOM_CSp, &
+                    Waves=OS%Waves, coupled_shelf=OS%Ice_shelf_CSp)
+    else
+      call step_MOM(OS%forces, OS%fluxes, OS%sfc_state, Time1, dt_coupling, OS%MOM_CSp, Waves=OS%Waves)
+    endif
   else
     n_max = 1 ; if (dt_coupling > OS%dt) n_max = ceiling(dt_coupling/OS%dt - 0.001)
     dt_dyn = dt_coupling / real(n_max)
@@ -709,6 +817,8 @@ subroutine update_ocean_model(Ice_ocean_boundary, OS, Ocean_sfc, &
   OS%Time = Master_time + Ocean_coupling_time_step
   OS%nstep = OS%nstep + 1
 
+  call linear_shelf_diagnostic_fluxes(OS%Ice_shelf_CSp, OS%grid, OS%US, OS%forces, OS%fluxes, .true.)
+
   call mech_forcing_diags(OS%forces, dt_coupling, OS%grid, OS%Time, OS%diag, OS%forcing_CSp%handles)
 
   if (OS%fluxes%fluxes_used) then
@@ -719,6 +829,8 @@ subroutine update_ocean_model(Ice_ocean_boundary, OS, Ocean_sfc, &
       call forcing_diagnostics(OS%fluxes, OS%sfc_state, OS%grid, OS%US, OS%Time, OS%diag, OS%forcing_CSp%handles)
     endif
   endif
+
+  call linear_shelf_diagnostic_fluxes(OS%Ice_shelf_CSp, OS%grid, OS%US, OS%forces, OS%fluxes, .false.)
 
   !only make ice-shelf frazil adjustments if sfc_state%frazil was updated (do_thermo=True)
   if (do_thermo .and. OS%use_ice_shelf .and. allocated(OS%sfc_state%frazil)) &
@@ -734,7 +846,8 @@ subroutine update_ocean_model(Ice_ocean_boundary, OS, Ocean_sfc, &
 end subroutine update_ocean_model
 
 !> This subroutine writes out the ocean model restart file.
-subroutine ocean_model_restart(OS, timestamp, restartname, stoch_restartname, num_rest_files)
+subroutine ocean_model_restart(OS, timestamp, restartname, stoch_restartname, num_rest_files, restart_directory, &
+                               additional_restart_directory)
   type(ocean_state_type),     pointer    :: OS !< A pointer to the structure containing the
                                                !! internal ocean state being saved to a restart file
   character(len=*), optional, intent(in) :: timestamp !< An optional timestamp string that should be
@@ -746,6 +859,18 @@ subroutine ocean_model_restart(OS, timestamp, restartname, stoch_restartname, nu
                                                !! This option distinguishes the cesm interface from the
                                                !! non-cesm interface
   integer, optional, intent(out)         :: num_rest_files !< number of restart files written
+  character(len=*), optional, intent(in) :: restart_directory !< Directory for MOM restart output.
+  character(len=*), optional, intent(in) :: additional_restart_directory !< Directory for shelf restarts.
+
+  character(len=200) :: restart_dir, additional_restart_dir
+
+  if (present(restart_directory)) then
+    restart_dir = restart_directory
+  else
+    restart_dir = OS%dirs%restart_output_dir
+  endif
+  additional_restart_dir = restart_dir
+  if (present(additional_restart_directory)) additional_restart_dir = additional_restart_directory
 
   if (.not.MOM_state_is_synchronized(OS%MOM_CSp)) &
       call MOM_error(WARNING, "End of MOM_main reached with inconsistent "//&
@@ -756,37 +881,36 @@ subroutine ocean_model_restart(OS, timestamp, restartname, stoch_restartname, nu
       "restart files can only be created after the buoyancy forcing is applied.")
 
   if (present(restartname)) then
-    call save_MOM_restart(OS%MOM_CSp, OS%dirs%restart_output_dir, OS%Time, &
+    call save_MOM_restart(OS%MOM_CSp, restart_dir, OS%Time, &
         OS%grid, GV=OS%GV, filename=restartname, num_rest_files=num_rest_files)
     call forcing_save_restart(OS%forcing_CSp, OS%grid, OS%Time, &
-         OS%dirs%restart_output_dir) ! Is this needed?
+         restart_dir) ! Is this needed?
     if (OS%use_ice_shelf) then
-      call ice_shelf_save_restart(OS%Ice_shelf_CSp, OS%Time, &
-            './RESTART/') !OS%dirs%restart_output_dir)
+      call ice_shelf_save_restart(OS%Ice_shelf_CSp, OS%Time, additional_restart_dir)
     endif
   else
     if (BTEST(OS%Restart_control,1)) then
-      call save_MOM_restart(OS%MOM_CSp, OS%dirs%restart_output_dir, OS%Time, &
+      call save_MOM_restart(OS%MOM_CSp, restart_dir, OS%Time, &
           OS%grid, time_stamped=.true., GV=OS%GV)
       call forcing_save_restart(OS%forcing_CSp, OS%grid, OS%Time, &
-           OS%dirs%restart_output_dir, time_stamped=.true.)
+           restart_dir, time_stamped=.true.)
       if (OS%use_ice_shelf) then
-        call ice_shelf_save_restart(OS%Ice_shelf_CSp, OS%Time, './RESTART/', .true.) ! OS%dirs%restart_output_dir, .true.)
+        call ice_shelf_save_restart(OS%Ice_shelf_CSp, OS%Time, additional_restart_dir, .true.)
       endif
     endif
     if (BTEST(OS%Restart_control,0)) then
-      call save_MOM_restart(OS%MOM_CSp, OS%dirs%restart_output_dir, OS%Time, &
+      call save_MOM_restart(OS%MOM_CSp, restart_dir, OS%Time, &
           OS%grid, GV=OS%GV)
       call forcing_save_restart(OS%forcing_CSp, OS%grid, OS%Time, &
-           OS%dirs%restart_output_dir)
+           restart_dir)
       if (OS%use_ice_shelf) then
-        call ice_shelf_save_restart(OS%Ice_shelf_CSp, OS%Time, './RESTART/') !OS%dirs%restart_output_dir)
+        call ice_shelf_save_restart(OS%Ice_shelf_CSp, OS%Time, additional_restart_dir)
       endif
     endif
   endif
   if (present(stoch_restartname)) then
     if (OS%do_sppt .OR. OS%pert_epbl) then
-      call write_stoch_restart_ocn('RESTART/'//trim(stoch_restartname))
+      call write_stoch_restart_ocn(trim(additional_restart_dir)//trim(stoch_restartname))
     endif
   endif
 
@@ -1168,6 +1292,273 @@ subroutine get_ocean_grid(OS, Gridp)
   Gridp => OS%grid
   return
 end subroutine get_ocean_grid
+
+!> Converts remapped GLC geometry into the shelf load used by MOM6's prescribed-movement pathway.
+subroutine update_ice_shelf_load_from_glc(OS, thickness_m, base_elevation_m, floating_fraction, &
+                                          floating_load_thickness_m, bed_elevation_m, grounded_fraction, &
+                                          is, ie, js, je, fraction_threshold, load_fraction_threshold, &
+                                          continuous_floating_load, fraction_tolerance, &
+                                          cavity_min_depth_m, &
+                                          startup_tolerance_kg_m2, allow_restart_load_transition, &
+                                          loaded_cells, floating_cells, total_load_thickness_m, &
+                                          load_contract, rule_support)
+  type(ocean_state_type), intent(inout) :: OS !< Complete ocean state.
+  integer, intent(in) :: is, ie, js, je !< Bounds of the remapped GLC fields.
+  real(real64), intent(in) :: thickness_m(is:ie,js:je) !< Remapped ice thickness [m].
+  real(real64), intent(in) :: base_elevation_m(is:ie,js:je) !< Ice base elevation, positive upward [m].
+  real(real64), intent(in) :: floating_fraction(is:ie,js:je) !< Remapped floating fraction [nondim].
+  real(real64), intent(in) :: floating_load_thickness_m(is:ie,js:je) !< Remapped floating load thickness [m].
+  real(real64), intent(in) :: bed_elevation_m(is:ie,js:je) !< Bed elevation, positive upward [m].
+  real(real64), intent(in) :: grounded_fraction(is:ie,js:je) !< Remapped grounded fraction [nondim].
+  real(real64), intent(in) :: fraction_threshold !< Floating melt classification threshold [nondim].
+  real(real64), intent(in) :: load_fraction_threshold !< Full-cell load threshold; zero is legacy [nondim].
+  logical, intent(in) :: continuous_floating_load !< Use conservative floating load instead of categorical load.
+  real(real64), intent(in) :: fraction_tolerance !< Allowed fraction overshoot [nondim].
+  real(real64), intent(in) :: cavity_min_depth_m !< Minimum floating cavity gap [m].
+  real(real64), intent(in) :: startup_tolerance_kg_m2 !< Allowed initial load mismatch [kg m-2].
+  logical, intent(in) :: allow_restart_load_transition !< Permit the expected first continuation-load transition.
+  integer, intent(out), optional :: loaded_cells !< Number of locally loaded cells.
+  integer, intent(out), optional :: floating_cells !< Number of locally melt-eligible cells.
+  real(real64), intent(in), optional :: total_load_thickness_m(is:ie,js:je) !< Total ice load [m].
+  character(len=*), intent(in), optional :: load_contract !< Explicit conservative load selection.
+  real(real64), intent(in), optional :: rule_support(is:ie,js:je) !< Full-cell support [nondim].
+
+  ! Local variables
+  integer :: i, j, ig, jg
+  integer :: loaded_cells_local, floating_cells_local
+  integer :: replay_index
+  real :: replay_seconds
+  real, allocatable :: replay_field(:,:)
+  character(len=1024) :: replay_file
+  character(len=320) :: replay_message
+
+  integer :: gis, gie, gjs, gje
+  real(real64) :: base_to_bed !< Vertical gap between the ice base and bed [m].
+  real(real64) :: floating !< Clipped floating fraction [nondim].
+  real(real64) :: grounded !< Clipped grounded fraction [nondim].
+  real(real64) :: total_fraction !< Clipped total ice coverage [nondim].
+  real(real64), allocatable :: thickness_local(:,:) !< Ice thickness on the MOM computational domain [m].
+  real(real64), allocatable :: load_fraction(:,:) !< Full-cell mechanical load classification [nondim].
+  real(real64), allocatable :: melt_eligibility(:,:) !< Full-cell floating melt classification [nondim].
+
+  if (.not. OS%use_ice_shelf .or. .not. associated(OS%Ice_shelf_CSp)) &
+    call MOM_error(FATAL, "mom_ocean_model_nuopc.F90, update_ice_shelf_load_from_glc: ice shelves are inactive.")
+  if ((fraction_threshold <= 0.0_real64) .or. (fraction_threshold > 1.0_real64)) &
+    call MOM_error(FATAL, &
+      "mom_ocean_model_nuopc.F90, update_ice_shelf_load_from_glc: fraction threshold is outside (0,1].")
+  if ((load_fraction_threshold < 0.0_real64) .or. (load_fraction_threshold > 1.0_real64)) &
+    call MOM_error(FATAL, &
+      "mom_ocean_model_nuopc.F90, update_ice_shelf_load_from_glc: load fraction threshold is outside [0,1].")
+
+  if (present(load_contract)) then
+    if (trim(load_contract) == "all_ice") then
+      if (.not. present(total_load_thickness_m)) &
+        call MOM_error(FATAL, "update_ice_shelf_load_from_glc: all_ice requires total load")
+      ! A warm-start intervention backfills endpoint total load while the original
+      ! ocean-bound geometry can describe the preceding exchange.  Comparing
+      ! their magnitudes would compare different ice states.  Bound the total
+      ! against contemporaneous thickness at its ISSM source instead.
+      if (any(.not. ieee_is_finite(total_load_thickness_m)) .or. &
+          any(total_load_thickness_m < 0.0_real64) .or. &
+          any(total_load_thickness_m >= 1.0e30_real64)) &
+        call MOM_error(FATAL, "update_ice_shelf_load_from_glc: invalid total load [m]")
+    endif
+  endif
+
+  gis = OS%grid%isc ; gie = OS%grid%iec ; gjs = OS%grid%jsc ; gje = OS%grid%jec
+  allocate(thickness_local(gis:gie,gjs:gje), source=0.0_real64)
+  allocate(load_fraction(gis:gie,gjs:gje), source=0.0_real64)
+  allocate(melt_eligibility(gis:gie,gjs:gje), source=0.0_real64)
+  loaded_cells_local = 0 ; floating_cells_local = 0
+
+  do j=js,je
+    jg = j + gjs - js
+    do i=is,ie
+      ig = i + gis - is
+      if (.not. ieee_is_finite(thickness_m(i,j)) .or. &
+          .not. ieee_is_finite(base_elevation_m(i,j)) .or. &
+          .not. ieee_is_finite(bed_elevation_m(i,j)) .or. &
+          .not. ieee_is_finite(floating_fraction(i,j)) .or. &
+          .not. ieee_is_finite(floating_load_thickness_m(i,j)) .or. &
+          .not. ieee_is_finite(grounded_fraction(i,j))) &
+        call MOM_error(FATAL, &
+          "mom_ocean_model_nuopc.F90, update_ice_shelf_load_from_glc: non-finite GLC geometry.")
+      if ((thickness_m(i,j) < 0.0_real64) .or. &
+          (floating_load_thickness_m(i,j) < 0.0_real64) .or. &
+          (floating_load_thickness_m(i,j) > thickness_m(i,j) + &
+            fraction_tolerance * max(1.0_real64, thickness_m(i,j))) .or. &
+          (floating_fraction(i,j) < -fraction_tolerance) .or. &
+          (grounded_fraction(i,j) < -fraction_tolerance) .or. &
+          (floating_fraction(i,j) > 1.0_real64 + fraction_tolerance) .or. &
+          (grounded_fraction(i,j) > 1.0_real64 + fraction_tolerance) .or. &
+          (floating_fraction(i,j) + grounded_fraction(i,j) > 1.0_real64 + fraction_tolerance)) &
+        call MOM_error(FATAL, &
+          "mom_ocean_model_nuopc.F90, update_ice_shelf_load_from_glc: invalid remapped ice fractions.")
+
+      floating = min(1.0_real64, max(0.0_real64, floating_fraction(i,j)))
+      grounded = min(1.0_real64, max(0.0_real64, grounded_fraction(i,j)))
+      total_fraction = min(1.0_real64, floating + grounded)
+      if (continuous_floating_load) then
+        thickness_local(ig,jg) = floating_load_thickness_m(i,j)
+      else
+        thickness_local(ig,jg) = thickness_m(i,j)
+      endif
+      base_to_bed = base_elevation_m(i,j) - bed_elevation_m(i,j)
+
+      ! The opt-in continuous pathway uses the separately remapped H*floating
+      ! extensive field.  Otherwise, preserve the Phase 1 categorical load:
+      ! zero selects any coverage and a positive value selects a threshold.
+      if (continuous_floating_load .and. &
+          (floating > fraction_tolerance) .and. &
+          (floating_load_thickness_m(i,j) > 0.0_real64)) then
+        load_fraction(ig,jg) = 1.0_real64
+        loaded_cells_local = loaded_cells_local + 1
+      elseif ((.not.continuous_floating_load) .and. &
+          (((load_fraction_threshold == 0.0_real64) .and. &
+             (total_fraction > fraction_tolerance)) .or. &
+            ((load_fraction_threshold > 0.0_real64) .and. &
+             (total_fraction >= load_fraction_threshold))) .and. &
+          (thickness_m(i,j) > 0.0_real64)) then
+        load_fraction(ig,jg) = 1.0_real64
+        loaded_cells_local = loaded_cells_local + 1
+      endif
+      ! Mechanical loading and basal melt ownership are independent.
+      if (present(load_contract)) then
+        if (trim(load_contract) == "all_ice") then
+          thickness_local(ig,jg) = total_load_thickness_m(i,j)
+          load_fraction(ig,jg) = 0.0_real64
+          if (total_load_thickness_m(i,j) > 0.0_real64) load_fraction(ig,jg) = 1.0_real64
+        endif
+      endif
+      if ((floating >= fraction_threshold) .and. (floating > grounded)) then
+        ! A flotation flag does not by itself imply a resolvable ocean cavity.
+        ! Retain the mechanical load in a subcritical/vanishing column, but do
+        ! not apply basal exchange until the base-to-bed gap exceeds the
+        ! configured cavity threshold.  A resolvable floating cavity must lie
+        ! inside the static wettable envelope.
+        if (base_to_bed > cavity_min_depth_m) then
+          if (OS%grid%mask2dT(ig,jg) <= 0.0) &
+            call MOM_error(FATAL, &
+              "mom_ocean_model_nuopc.F90, update_ice_shelf_load_from_glc: floating ice lies outside "// &
+              "the wettable envelope.")
+          melt_eligibility(ig,jg) = 1.0_real64
+          floating_cells_local = floating_cells_local + 1
+        endif
+      elseif ((load_fraction(ig,jg) > 0.0_real64) .and. &
+              (base_to_bed > cavity_min_depth_m) .and. (OS%grid%mask2dT(ig,jg) <= 0.0)) then
+        call MOM_error(FATAL, &
+          "mom_ocean_model_nuopc.F90, update_ice_shelf_load_from_glc: ocean-connected ice lies outside the envelope.")
+      endif
+    enddo
+  enddo
+
+  if (len_trim(OS%prescribed_shelf_prefix) > 0) then
+    if (OS%prescribed_shelf_interval_s <= 0.0) &
+      call MOM_error(FATAL, 'Nonpositive prescribed geometry interval')
+    replay_seconds = time_type_to_real(OS%Time)-OS%prescribed_shelf_origin_s
+    if (replay_seconds < 0.0) call MOM_error(FATAL, 'Negative prescribed geometry clock')
+    replay_index = floor(replay_seconds/OS%prescribed_shelf_interval_s)
+    write(replay_file,'(a,i6.6,a)') trim(OS%prescribed_shelf_prefix), replay_index, '.nc'
+    if (.not.file_exists(trim(replay_file))) call MOM_error(FATAL, 'Missing prescribed geometry: '//trim(replay_file))
+    allocate(replay_field(OS%grid%isd:OS%grid%ied,OS%grid%jsd:OS%grid%jed), source=0.0)
+    call MOM_read_data(trim(replay_file), 'load_thickness_m', replay_field, OS%grid%Domain)
+    do j=gjs,gje ; do i=gis,gie
+      thickness_local(i,j) = real(replay_field(i,j),real64)
+      load_fraction(i,j) = 0.0_real64
+      if (thickness_local(i,j) > 0.0_real64) load_fraction(i,j) = 1.0_real64
+    enddo ; enddo
+    call MOM_read_data(trim(replay_file), 'melt_eligibility', replay_field, OS%grid%Domain)
+    do j=gjs,gje ; do i=gis,gie
+      melt_eligibility(i,j) = real(replay_field(i,j),real64)
+    enddo ; enddo
+    deallocate(replay_field)
+    write(replay_message,'(a,i0,a,es23.15,a)') 'PRESCRIBED_SHELF_DIAGNOSTIC index=', replay_index, &
+        ' elapsed_s=', replay_seconds, ' archived load/melt mask override live imports'
+    call MOM_mesg(replay_message)
+  endif
+
+  if (present(rule_support)) call set_sensitivity_exchange_support(OS%Ice_shelf_CSp, &
+       OS%grid, rule_support, is, ie, js, je)
+  loaded_cells_local = count(load_fraction > 0.0_real64)
+  call update_coupled_shelf_load(OS%Ice_shelf_CSp, OS%grid, OS%US, thickness_local, &
+       load_fraction, melt_eligibility, gis, gie, gjs, gje, startup_tolerance_kg_m2, &
+       allow_restart_load_transition, fluxes=OS%fluxes, flux_tmp=OS%flux_tmp)
+
+  if (present(loaded_cells)) loaded_cells = loaded_cells_local
+  if (present(floating_cells)) floating_cells = floating_cells_local
+  deallocate(thickness_local, load_fraction, melt_eligibility)
+end subroutine update_ice_shelf_load_from_glc
+
+!> Returns the legacy nonnegative ice-equivalent basal melt rate.
+subroutine query_icesheet_basal_melt_rate(OS, melt_rate, is, ie, js, je, &
+                                          active_cells, zeroed_cells, clamped_cells)
+  type(ocean_state_type), intent(in) :: OS !< Complete ocean state.
+  integer, intent(in) :: is, ie, js, je !< Computational-domain bounds.
+  real(real64), intent(out) :: melt_rate(is:ie,js:je) !< Positive ice-equivalent melt rate [m s-1].
+  integer, intent(out), optional :: active_cells !< Number of locally active floating cells.
+  integer, intent(out), optional :: zeroed_cells !< Number of locally zero-valued cells.
+  integer, intent(out), optional :: clamped_cells !< Number of locally refreezing cells clamped to zero.
+
+  ! Local variables
+  integer :: active_cells_local, clamped_cells_local
+  integer :: i, j
+  real :: rho_ice_internal !< Configured shelf-ice density [R ~> kg m-3].
+  real(real64) :: rho_ice !< Configured shelf-ice density [kg m-3].
+  real(real64), allocatable :: basal_mass_flux(:,:) !< Signed basal mass flux [kg m-2 s-1].
+  real(real64), allocatable :: basal_heat_flux(:,:) !< Basal heat flux [W m-2].
+  real(real64), allocatable :: basal_salt_flux(:,:) !< Basal salt flux [kg m-2 s-1].
+  real(real64), allocatable :: interface_temperature(:,:) !< Interface temperature [degC].
+
+  allocate(basal_mass_flux(is:ie,js:je), basal_heat_flux(is:ie,js:je), &
+           basal_salt_flux(is:ie,js:je), interface_temperature(is:ie,js:je))
+  call query_icesheet_thermodynamic_forcing(OS, basal_mass_flux, basal_heat_flux, &
+       basal_salt_flux, interface_temperature, is, ie, js, je, active_cells_local)
+  call ice_shelf_query(OS%Ice_shelf_CSp, OS%grid, density_ice=rho_ice_internal)
+  rho_ice = real(rho_ice_internal * OS%US%R_to_kg_m3, real64)
+  if ((.not. ieee_is_finite(rho_ice)) .or. (rho_ice <= 0.0_real64)) &
+    call MOM_error(FATAL, &
+      "mom_ocean_model_nuopc.F90, query_icesheet_basal_melt_rate: invalid configured ice density.")
+
+  melt_rate(:,:) = 0.0_real64
+  clamped_cells_local = 0
+  do j=js,je ; do i=is,ie
+    if (basal_mass_flux(i,j) > 0.0_real64) then
+      melt_rate(i,j) = basal_mass_flux(i,j) / rho_ice
+    elseif (basal_mass_flux(i,j) < 0.0_real64) then
+      clamped_cells_local = clamped_cells_local + 1
+    endif
+  enddo ; enddo
+
+  if (present(active_cells)) active_cells = active_cells_local
+  if (present(zeroed_cells)) zeroed_cells = ((ie - is + 1) * (je - js + 1)) - count(melt_rate > 0.0_real64)
+  if (present(clamped_cells)) clamped_cells = clamped_cells_local
+  deallocate(basal_mass_flux, basal_heat_flux, basal_salt_flux, interface_temperature)
+end subroutine query_icesheet_basal_melt_rate
+
+!> Returns signed floating-only basal thermodynamic fields in coupling units.
+subroutine query_icesheet_thermodynamic_forcing(OS, basal_mass_flux, basal_heat_flux, &
+                                                basal_salt_flux, interface_temperature, &
+                                                is, ie, js, je, active_cells)
+  type(ocean_state_type), intent(in) :: OS !< Complete ocean state.
+  integer, intent(in) :: is, ie, js, je !< Computational-domain bounds.
+  real(real64), intent(out) :: basal_mass_flux(is:ie,js:je) !< Signed ice-loss flux [kg m-2 s-1].
+  real(real64), intent(out) :: basal_heat_flux(is:ie,js:je) !< Heat flux positive into ice [W m-2].
+  real(real64), intent(out) :: basal_salt_flux(is:ie,js:je) !< Salt flux positive into ocean [kg m-2 s-1].
+  real(real64), intent(out) :: interface_temperature(is:ie,js:je) !< Interface temperature [degC].
+  integer, intent(out), optional :: active_cells !< Number of locally active floating cells.
+
+  integer :: active_cells_local
+
+  basal_mass_flux(:,:) = 0.0_real64
+  basal_heat_flux(:,:) = 0.0_real64
+  basal_salt_flux(:,:) = 0.0_real64
+  interface_temperature(:,:) = 0.0_real64
+  active_cells_local = 0
+  if (OS%use_ice_shelf .and. associated(OS%Ice_shelf_CSp)) &
+    call query_ice_shelf_thermodynamic_forcing(OS%Ice_shelf_CSp, OS%grid, OS%US, is, ie, js, je, &
+         basal_mass_flux, basal_heat_flux, basal_salt_flux, interface_temperature, active_cells_local)
+  if (present(active_cells)) active_cells = active_cells_local
+end subroutine query_icesheet_thermodynamic_forcing
 
 !> Returns eps_omesh read from param file
 real function get_eps_omesh(OS)

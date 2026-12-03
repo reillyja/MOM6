@@ -48,6 +48,7 @@ type, public :: diabatic_aux_CS ; private
   real    :: rivermix_depth = 0.0  !< The depth to which rivers are mixed if do_rivermix = T [Z ~> m].
   real    :: dSalt_frac_max  !< An upper limit on the fraction of the salt in a layer that can be
                              !! lost to the net surface salt fluxes within a timestep [nondim]
+  character(len=32) :: frazil_region = 'all' !< Native or shelf-only region.
   logical :: reclaim_frazil  !<   If true, try to use any frazil heat deficit to
                              !! to cool the topmost layer down to the freezing
                              !! point.  The default is true.
@@ -59,6 +60,8 @@ type, public :: diabatic_aux_CS ; private
                              !! if fluxes are applied over land points. This
                              !! flag must be used when the ocean is coupled with
                              !! sea ice and ice shelves and use_ePBL = true.
+  real :: grounding_warning_tol !< The minimum unprocessed surface mass-flux thickness
+                             !! that triggers a grounding warning [H ~> m or kg m-2].
   logical :: use_river_heat_content !< If true, assumes that ice-ocean boundary
                              !! has provided a river heat content. Otherwise, runoff
                              !! is added with a temperature of the local SST.
@@ -136,8 +139,15 @@ subroutine make_frazil(h, tv, G, GV, US, CS, p_surf, halo, frac_shelf_h)
   real :: hc    ! A layer's heat capacity [Q R Z C-1 ~> J m-2 degC-1].
   logical :: T_fr_set  ! True if the freezing point has been calculated for a
                        ! row of points.
+  logical :: eligible(SZI_(G),SZJ_(G)) ! Eligible columns [nondim].
   integer :: i, j, k, is, ie, js, je, nz
 
+  eligible(:,:) = .true.
+  if (trim(CS%frazil_region) == 'full_floating_shelf') then
+    if (.not.associated(tv%shelf_frazil_mask)) &
+      call MOM_error(FATAL, 'MOM_diabatic_aux: shelf-only frazil requires an explicit eligibility mask')
+    eligible(:,:) = tv%shelf_frazil_mask(:,:) > 0.5
+  endif
   is = G%isc ; ie = G%iec ; js = G%jsc ; je = G%jec ; nz = GV%ke
   if (present(halo)) then
     is = G%isc-halo ; ie = G%iec+halo ; js = G%jsc-halo ; je = G%jec+halo
@@ -171,7 +181,7 @@ subroutine make_frazil(h, tv, G, GV, US, CS, p_surf, halo, frac_shelf_h)
 
     if (CS%reclaim_frazil) then
       T_fr_set = .false.
-      do i=is,ie ; if (tv%frazil(i,j) > 0.0) then
+      do i=is,ie ; if (eligible(i,j) .and. tv%frazil(i,j) > 0.0) then
         if (.not.T_fr_set) then
           call calculate_TFreeze(tv%S(i:ie,j,1), pressure(i:ie,1), T_freeze(i:ie), &
                                  tv%eqn_of_state)
@@ -196,7 +206,7 @@ subroutine make_frazil(h, tv, G, GV, US, CS, p_surf, halo, frac_shelf_h)
     do k=nz,1,-1
       T_fr_set = .false.
       do i=is,ie
-        if (((G%mask2dT(i,j) > 0.0) .and. (.not. (frac_shelf_h(i,j) > 0.0))) .and. &
+        if ((eligible(i,j) .and. (G%mask2dT(i,j) > 0.0) .and. (.not. (frac_shelf_h(i,j) > 0.0))) .and. &
             ((tv%T(i,j,k) < 0.0) .or. (fraz_col(i) > 0.0))) then
           if (.not.T_fr_set) then
             call calculate_TFreeze(tv%S(i:ie,j,k), pressure(i:ie,k), T_freeze(i:ie), &
@@ -228,7 +238,7 @@ subroutine make_frazil(h, tv, G, GV, US, CS, p_surf, halo, frac_shelf_h)
     do k=nz,1,-1
       T_fr_set = .false.
       do i=is,ie
-        if ((G%mask2dT(i,j) > 0.0) .and. &
+        if (eligible(i,j) .and. (G%mask2dT(i,j) > 0.0) .and. &
             ((tv%T(i,j,k) < 0.0) .or. (fraz_col(i) > 0.0))) then
           if (.not.T_fr_set) then
             call calculate_TFreeze(tv%S(i:ie,j,k), pressure(i:ie,k), T_freeze(i:ie), &
@@ -261,6 +271,31 @@ subroutine make_frazil(h, tv, G, GV, US, CS, p_surf, halo, frac_shelf_h)
     enddo
   enddo
 
+  if (trim(CS%frazil_region) == 'full_floating_shelf') then
+    if (.not.associated(tv%shelf_frazil_post_margin)) then
+      allocate(tv%shelf_frazil_post_margin(lbound(tv%frazil,1):ubound(tv%frazil,1), &
+          lbound(tv%frazil,2):ubound(tv%frazil,2)))
+      tv%shelf_frazil_post_margin(:,:) = huge(1.0)
+    endif
+    do j=js,je
+      ps(:) = 0.0
+      if (present(p_surf)) ps(is:ie) = p_surf(is:ie,j)
+      do k=1,nz
+        if (CS%pressure_dependent_frazil) then
+          if (k == 1) then
+            pressure(is:ie,k) = ps(is:ie)+(0.5*H_to_RL2_T2)*h(is:ie,j,k)
+          else
+            pressure(is:ie,k) = pressure(is:ie,k-1)+(0.5*H_to_RL2_T2)*(h(is:ie,j,k)+h(is:ie,j,k-1))
+          endif
+        endif
+        call calculate_TFreeze(tv%S(is:ie,j,k), pressure(is:ie,k), T_freeze(is:ie), tv%eqn_of_state)
+        do i=is,ie
+          if (eligible(i,j) .and. G%mask2dT(i,j)>0.0 .and. h(i,j,k)>0.0) &
+            tv%shelf_frazil_post_margin(i,j) = min(tv%shelf_frazil_post_margin(i,j), tv%T(i,j,k)-T_freeze(i))
+        enddo
+      enddo
+    enddo
+  endif
   tv%frazil_was_reset = .false.
 
   call cpu_clock_end(id_clock_frazil)
@@ -1229,14 +1264,16 @@ subroutine applyBoundaryFluxesInOut(CS, G, GV, US, dt, fluxes, optics, nsw, h, t
 
       ! If anything remains after the k-loop, then we have grounded out, which is a problem.
       if (netMassIn(i)+netMassOut(i) /= 0.0) then
+        if (abs(netMassIn(i)+netMassOut(i)) > CS%grounding_warning_tol) then
 !$OMP critical
-        numberOfGroundings = numberOfGroundings +1
-        if (numberOfGroundings<=maxGroundings) then
-          iGround(numberOfGroundings) = i ! Record i,j location of event for
-          jGround(numberOfGroundings) = j ! warning message
-          hGrounding(numberOfGroundings) = netMassIn(i)+netMassOut(i)
-        endif
+          numberOfGroundings = numberOfGroundings +1
+          if (numberOfGroundings<=maxGroundings) then
+            iGround(numberOfGroundings) = i ! Record i,j location of event for
+            jGround(numberOfGroundings) = j ! warning message
+            hGrounding(numberOfGroundings) = netMassIn(i)+netMassOut(i)
+          endif
 !$OMP end critical
+        endif
         if (CS%id_createdH>0) CS%createdH(i,j) = CS%createdH(i,j) - (netMassIn(i)+netMassOut(i))/dt
       endif
 
@@ -1430,6 +1467,10 @@ subroutine diabatic_aux_init(Time, G, GV, US, param_file, diag, CS, useALEalgori
   call get_param(param_file, mdl, "ENABLE_THERMODYNAMICS", use_temperature, &
                  "If true, temperature and salinity are used as state variables.", default=.true.)
 
+  call get_param(param_file, mdl, 'FRAZIL_APPLY_REGION', CS%frazil_region, &
+      'Frazil region: all or full_floating_shelf (isolated coupled diagnostic).', default='all')
+  if (trim(CS%frazil_region) /= 'all' .and. trim(CS%frazil_region) /= 'full_floating_shelf') &
+    call MOM_error(FATAL, 'MOM_diabatic_aux: invalid FRAZIL_APPLY_REGION')
   call get_param(param_file, mdl, "RECLAIM_FRAZIL", CS%reclaim_frazil, &
                  "If true, try to use any frazil heat deficit to cool any "//&
                  "overlying layers down to the freezing point, thereby "//&
@@ -1445,6 +1486,10 @@ subroutine diabatic_aux_init(Time, G, GV, US, param_file, diag, CS, useALEalgori
                  "when making frazil. The default is false, which will be "//&
                  "faster but is inappropriate with ice-shelf cavities.", &
                  default=.false., do_not_log=.not.use_temperature)
+  call get_param(param_file, mdl, "GROUNDING_WARNING_TOL", CS%grounding_warning_tol, &
+                 "The minimum unprocessed surface mass-flux thickness that triggers a grounding warning. "//&
+                 "This does not alter the applied flux or the created thickness diagnostic.", &
+                 units="m", default=0.0, scale=GV%m_to_H)
 
   if (use_ePBL) then
     call get_param(param_file, mdl, "IGNORE_FLUXES_OVER_LAND", CS%ignore_fluxes_over_land,&

@@ -6,6 +6,7 @@
 module MOM_state_initialization
 
 use MOM_debugging, only : hchksum, qchksum, uvchksum
+use MOM_spatial_means, only : global_area_integral
 use MOM_density_integrals, only : int_specific_vol_dp
 use MOM_density_integrals, only : find_depth_of_pressure_in_cell
 use MOM_coms, only : max_across_PEs, min_across_PEs, reproducing_sum
@@ -101,6 +102,8 @@ implicit none ; private
 #include <MOM_memory.h>
 
 public MOM_initialize_state, MOM_initialize_OBCs
+public :: pressure_displacement_depth
+public :: allocate_pressure_displacement_reference
 
 ! A note on unit descriptions in comments: MOM6 uses units that can be rescaled for dimensional
 ! consistency testing. These are noted in comments with units like Z, H, L, and T, along with
@@ -109,6 +112,25 @@ public MOM_initialize_state, MOM_initialize_OBCs
 
 character(len=40)  :: mdl = "MOM_state_initialization" !< This module's name.
 
+!> Immutable unloaded profiles and restartable pressure-displacement accounting.
+!! All depths are in depth units; this private implementation requires Boussinesq coordinates.
+type, public :: pressure_displacement_reference
+  real, pointer :: h0(:,:,:) => NULL() !< Unloaded layer depths [Z ~> m].
+  real, pointer :: t0(:,:,:) => NULL(), tt(:,:,:) => NULL(), tb(:,:,:) => NULL() !< Temperature [C].
+  real, pointer :: s0(:,:,:) => NULL(), st(:,:,:) => NULL(), sb(:,:,:) => NULL() !< Salinity [S].
+  real, pointer :: previous(:,:) => NULL() !< Previously accepted displaced depth [Z ~> m].
+  real, pointer :: captured => NULL() !< Explicit reference validity; zero is a valid ice-free load.
+  real, pointer :: min_depth => NULL() !< Minimum depth per layer [Z ~> m].
+  real, pointer :: z_tolerance => NULL() !< Native trimming depth tolerance [Z ~> m].
+  real, pointer :: pressure_bugfix => NULL() !< Persisted native pressure-integration convention.
+  real, pointer :: start_s => NULL(), end_s => NULL() !< Active exchange interval, absolute seconds.
+  real, pointer :: interval_valid => NULL() !< Whether an interval has been initialized.
+  real, pointer :: geometry_rate => NULL() !< Active water-mass source from geometry [R Z L2 T-1].
+  real, pointer :: initial_volume => NULL() !< Post-trimming target volume [Z L2 ~> m3].
+  real, pointer :: initial_displacement => NULL() !< Initially displaced volume [Z L2 ~> m3].
+  real, pointer :: applied_before => NULL(), applied_volume => NULL() !< Geometry volume applied [Z L2].
+end type pressure_displacement_reference
+
 contains
 
 !> Initialize temporally evolving fields, either as initial
@@ -116,7 +138,7 @@ contains
 subroutine MOM_initialize_state(u, v, h, tv, Time, G, GV, US, PF, dirs, &
                                 restart_CS, ALE_CSp, tracer_Reg, sponge_CSp, &
                                 ALE_sponge_CSp, oda_incupd_CSp, OBC_for_remap, &
-                                Time_in, frac_shelf_h, mass_shelf, OBC_for_bug)
+                                Time_in, frac_shelf_h, mass_shelf, OBC_for_bug, displacement_reference)
   type(ocean_grid_type),      intent(inout) :: G    !< The ocean's grid structure.
   type(verticalGrid_type),    intent(in)    :: GV   !< The ocean's vertical grid structure.
   type(unit_scale_type),      intent(in)    :: US   !< A dimensional unit scaling type
@@ -155,6 +177,7 @@ subroutine MOM_initialize_state(u, v, h, tv, Time, G, GV, US, PF, dirs, &
   type(ocean_OBC_type), optional, pointer   :: OBC_for_bug  !< An open boundary condition control structure
                                                     !! that might be used to store OBC temperatures and
                                                     !! salinities if OBC_RESERVOIR_INIT_BUG is true.
+  type(pressure_displacement_reference), optional, pointer :: displacement_reference
   ! Local variables
   real :: depth_tot(SZI_(G),SZJ_(G))   ! The nominal total depth of the ocean [Z ~> m]
   real :: dz(SZI_(G),SZJ_(G),SZK_(GV)) ! The layer thicknesses in geopotential (z) units [Z ~> m]
@@ -478,7 +501,8 @@ subroutine MOM_initialize_state(u, v, h, tv, Time, G, GV, US, PF, dirs, &
   if (depress_sfc) then
     call depress_surface(h, G, GV, US, PF, tv, just_read=just_read)
   elseif (trim_ic_for_p_surf) then
-    call trim_for_ice(PF, G, GV, US, ALE_CSp, tv, h, just_read=just_read)
+    call trim_for_ice(PF, G, GV, US, ALE_CSp, tv, h, just_read=just_read, &
+                      displacement_reference=displacement_reference)
   elseif (new_sim .and. use_ice_shelf .and. present(mass_shelf)) then
     call calc_sfc_displacement(PF, G, GV, US, mass_shelf, tv, h)
   endif
@@ -1256,7 +1280,7 @@ end subroutine depress_surface
 
 !> Adjust the layer thicknesses by cutting away the top of each model column at the depth
 !! where the hydrostatic pressure matches an imposed surface pressure read from file.
-subroutine trim_for_ice(PF, G, GV, US, ALE_CSp, tv, h, just_read)
+subroutine trim_for_ice(PF, G, GV, US, ALE_CSp, tv, h, just_read, displacement_reference)
   type(param_file_type),   intent(in)    :: PF !< Parameter file structure
   type(ocean_grid_type),   intent(in)    :: G  !< Ocean grid structure
   type(verticalGrid_type), intent(in)    :: GV !< Vertical grid structure
@@ -1275,6 +1299,7 @@ subroutine trim_for_ice(PF, G, GV, US, ALE_CSp, tv, h, just_read)
   real, dimension(SZI_(G),SZJ_(G),SZK_(GV)) :: T_t, T_b ! Top and bottom edge values for reconstructions
                                                         ! of temperature within each layer [C ~> degC]
   character(len=200) :: inputdir, filename, p_surf_file, p_surf_var ! Strings for file/path
+  type(pressure_displacement_reference), optional, pointer :: displacement_reference
   real :: scale_factor   ! A file-dependent scaling factor for the input pressure [various].
   real :: min_thickness  ! The minimum layer thickness [H ~> m or kg m-2].
   real :: z_tolerance    ! The tolerance with which to find the depth matching a specified pressure [Z ~> m].
@@ -1284,6 +1309,7 @@ subroutine trim_for_ice(PF, G, GV, US, ALE_CSp, tv, h, just_read)
                                   ! for remapping.  Values below 20190101 recover the remapping
                                   ! answers from 2018, while higher values use more robust
                                   ! forms of the same remapping expressions.
+  logical :: compensation_native_tests !< Run an independent scratch-column benchmark.
   logical :: use_remapping ! If true, remap the initial conditions.
   logical :: use_frac_dp_bugfix   ! If true, use bugfix. Otherwise, pressure input to EOS is negative.
   type(remapping_CS), pointer :: remap_CS => NULL()
@@ -1358,6 +1384,28 @@ subroutine trim_for_ice(PF, G, GV, US, ALE_CSp, tv, h, just_read)
     enddo ; enddo ; enddo
   endif
 
+  if (present(displacement_reference)) then
+    if (associated(displacement_reference)) then
+      if (displacement_reference%captured == 0.0) then
+        if (.not.GV%Boussinesq) call MOM_error(FATAL, 'Compensation reference requires Boussinesq mode')
+        displacement_reference%h0(:,:,:) = h(:,:,:) * GV%H_to_Z
+        displacement_reference%t0(:,:,:) = tv%T(:,:,:) ; displacement_reference%s0(:,:,:) = tv%S(:,:,:)
+        displacement_reference%tt(:,:,:) = T_t(:,:,:) ; displacement_reference%tb(:,:,:) = T_b(:,:,:)
+        displacement_reference%st(:,:,:) = S_t(:,:,:) ; displacement_reference%sb(:,:,:) = S_b(:,:,:)
+        displacement_reference%min_depth = min_thickness*GV%H_to_Z
+        displacement_reference%z_tolerance = z_tolerance
+        displacement_reference%pressure_bugfix = 0.0
+        if (use_frac_dp_bugfix) displacement_reference%pressure_bugfix = 1.0
+        displacement_reference%captured = 1.0
+        call pressure_displacement_depth(displacement_reference, G, GV, US, tv, p_surf, &
+                                         displacement_reference%previous)
+        call get_param(PF, mdl, "COMPENSATION_NATIVE_TESTS", compensation_native_tests, default=.false.)
+        if (compensation_native_tests) &
+          call pressure_displacement_self_test(displacement_reference, G, GV, US, tv)
+      endif
+    endif
+  endif
+
   do j=G%jsc,G%jec ; do i=G%isc,G%iec
     call cut_off_column_top(GV%ke, tv, GV, US, GV%g_Earth, G%bathyT(i,j)+G%Z_ref, min_thickness, &
                tv%T(i,j,:), T_t(i,j,:), T_b(i,j,:), tv%S(i,j,:), S_t(i,j,:), S_b(i,j,:), &
@@ -1365,6 +1413,18 @@ subroutine trim_for_ice(PF, G, GV, US, ALE_CSp, tv, h, just_read)
                frac_dp_bugfix=use_frac_dp_bugfix)
   enddo ; enddo
 
+
+  if (present(displacement_reference)) then
+    if (associated(displacement_reference)) then
+      do j=G%jsc,G%jec ; do i=G%isc,G%iec
+        p_surf(i,j) = 0.0
+        do k=1,GV%ke ; p_surf(i,j) = p_surf(i,j)+GV%H_to_Z*h(i,j,k) ; enddo
+      enddo ; enddo
+      displacement_reference%initial_volume = global_area_integral(p_surf, G)
+      displacement_reference%initial_displacement = &
+          global_area_integral(displacement_reference%previous, G)
+    endif
+  endif
 end subroutine trim_for_ice
 
 !> Calculate the hydrostatic equilibrium position of the surface under an ice shelf
@@ -3273,5 +3333,119 @@ subroutine MOM_state_init_tests(G, GV, US, tv)
   if (associated(remap_CS)) deallocate(remap_CS)
 
 end subroutine MOM_state_init_tests
+
+
+!> Allocate the reference before ocean initialization, independently of shelf initialization order.
+subroutine allocate_pressure_displacement_reference(ref, G, nz)
+  type(pressure_displacement_reference), pointer :: ref !< New reference owned by the shelf after initialization.
+  type(ocean_grid_type), intent(in) :: G !< Ocean grid, including halos.
+  integer, intent(in) :: nz !< Number of ocean layers.
+  if (associated(ref)) call MOM_error(FATAL, 'Compensation reference was already allocated')
+  allocate(ref)
+  allocate(ref%h0(G%isd:G%ied,G%jsd:G%jed,nz), source=0.0)
+  allocate(ref%t0(G%isd:G%ied,G%jsd:G%jed,nz), source=0.0)
+  allocate(ref%s0(G%isd:G%ied,G%jsd:G%jed,nz), source=0.0)
+  allocate(ref%tt(G%isd:G%ied,G%jsd:G%jed,nz), source=0.0)
+  allocate(ref%tb(G%isd:G%ied,G%jsd:G%jed,nz), source=0.0)
+  allocate(ref%st(G%isd:G%ied,G%jsd:G%jed,nz), source=0.0)
+  allocate(ref%sb(G%isd:G%ied,G%jsd:G%jed,nz), source=0.0)
+  allocate(ref%previous(G%isd:G%ied,G%jsd:G%jed), source=0.0)
+  allocate(ref%captured, source=0.0)
+  allocate(ref%min_depth, source=0.0)
+  allocate(ref%z_tolerance, source=0.0)
+  allocate(ref%pressure_bugfix, source=0.0)
+  allocate(ref%start_s, source=0.0)
+  allocate(ref%end_s, source=0.0)
+  allocate(ref%interval_valid, source=0.0)
+  allocate(ref%geometry_rate, source=0.0)
+  allocate(ref%initial_volume, source=0.0)
+  allocate(ref%initial_displacement, source=0.0)
+  allocate(ref%applied_before, source=0.0)
+  allocate(ref%applied_volume, source=0.0)
+end subroutine allocate_pressure_displacement_reference
+
+!> Evaluate pressure trimming on immutable scratch columns, without touching prognostic state.
+subroutine pressure_displacement_depth(ref, G, GV, US, tv, pressure, displaced)
+  type(pressure_displacement_reference), intent(in) :: ref !< Captured unloaded profiles.
+  type(ocean_grid_type), intent(in) :: G !< Ocean grid.
+  type(verticalGrid_type), intent(in) :: GV !< Boussinesq vertical grid.
+  type(unit_scale_type), intent(in) :: US !< Unit conversions.
+  type(thermo_var_ptrs), intent(in) :: tv !< Supplies the configured EOS only.
+  real, intent(in) :: pressure(SZI_(G),SZJ_(G)) !< Actual full-cell surface pressure [R L2 T-2].
+  real, intent(out) :: displaced(SZI_(G),SZJ_(G)) !< Displaced water depth [Z].
+  real :: h_work(GV%ke), t_work(GV%ke), s_work(GV%ke) !< Scratch column state.
+  real :: original_depth, remaining_depth !< Original and trimmed depths [Z].
+  type(remapping_CS), pointer :: no_remap => NULL()
+  integer :: i, j, k
+
+  if (.not.GV%Boussinesq) call MOM_error(FATAL, 'Incremental displacement requires Boussinesq coordinates')
+  if (ref%captured /= 1.0) call MOM_error(FATAL, 'Missing immutable compensation pressure reference')
+  displaced(:,:) = 0.0
+  do j=G%jsc,G%jec ; do i=G%isc,G%iec
+    if (G%mask2dT(i,j) <= 0.0) cycle
+    original_depth = 0.0
+    do k=1,GV%ke
+      original_depth = original_depth + ref%h0(i,j,k)
+      h_work(k) = ref%h0(i,j,k) * GV%Z_to_H
+      t_work(k) = ref%t0(i,j,k) ; s_work(k) = ref%s0(i,j,k)
+    enddo
+    call cut_off_column_top(GV%ke, tv, GV, US, GV%g_Earth, G%bathyT(i,j)+G%Z_ref, &
+        ref%min_depth*GV%Z_to_H, t_work, ref%tt(i,j,:), ref%tb(i,j,:), &
+        s_work, ref%st(i,j,:), ref%sb(i,j,:), max(pressure(i,j), 0.0), h_work, no_remap, &
+        z_tol=ref%z_tolerance, frac_dp_bugfix=ref%pressure_bugfix > 0.0)
+    remaining_depth = 0.0
+    do k=1,GV%ke ; remaining_depth = remaining_depth + GV%H_to_Z*h_work(k) ; enddo
+    displaced(i,j) = max(0.0, original_depth-remaining_depth)
+  enddo ; enddo
+end subroutine pressure_displacement_depth
+
+!> Independent constant-density native benchmark with saturated and fractional cell-mean loads.
+subroutine pressure_displacement_self_test(ref, G, GV, US, tv)
+  type(pressure_displacement_reference), intent(in) :: ref !< Original captured reference, never modified.
+  type(ocean_grid_type), intent(in) :: G !< Grid and cell areas.
+  type(verticalGrid_type), intent(in) :: GV !< Boussinesq coordinate.
+  type(unit_scale_type), intent(in) :: US !< Unit conversions.
+  type(thermo_var_ptrs), intent(in) :: tv !< Configured EOS.
+  type(pressure_displacement_reference) :: test_ref
+  real :: pressure(SZI_(G),SZJ_(G)), actual(SZI_(G),SZJ_(G)) !< Pressure and displaced depth.
+  real :: density(1), factor, depth, expected, error, maximum_error !< Benchmark quantities.
+  character(len=256) :: message
+  integer :: i, j, k, test
+
+  test_ref%h0 => ref%h0 ; test_ref%captured => ref%captured
+  test_ref%min_depth => ref%min_depth ; test_ref%z_tolerance => ref%z_tolerance
+  test_ref%pressure_bugfix => ref%pressure_bugfix
+  allocate(test_ref%t0(G%isd:G%ied,G%jsd:G%jed,GV%ke), source=-1.9)
+  allocate(test_ref%tt(G%isd:G%ied,G%jsd:G%jed,GV%ke), source=-1.9)
+  allocate(test_ref%tb(G%isd:G%ied,G%jsd:G%jed,GV%ke), source=-1.9)
+  allocate(test_ref%s0(G%isd:G%ied,G%jsd:G%jed,GV%ke), source=33.8)
+  allocate(test_ref%st(G%isd:G%ied,G%jsd:G%jed,GV%ke), source=33.8)
+  allocate(test_ref%sb(G%isd:G%ied,G%jsd:G%jed,GV%ke), source=33.8)
+  call calculate_density((/-1.9/), (/33.8/), (/0.0/), density, tv%eqn_of_state)
+  maximum_error = 0.0
+  do test=1,7
+    pressure(:,:) = 0.0
+    do j=G%jsc,G%jec ; do i=G%isc,G%iec
+      factor = real(test-1)*0.25
+      if (test == 7) factor = real(modulo(i+3*j, 5))*0.5
+      pressure(i,j) = density(1)*GV%g_Earth*(G%bathyT(i,j)+G%Z_ref)*factor
+    enddo ; enddo
+    call pressure_displacement_depth(test_ref, G, GV, US, tv, pressure, actual)
+    do j=G%jsc,G%jec ; do i=G%isc,G%iec
+      if (G%mask2dT(i,j) <= 0.0) cycle
+      depth = 0.0
+      do k=1,GV%ke ; depth = depth+ref%h0(i,j,k) ; enddo
+      expected = min(pressure(i,j)/(density(1)*GV%g_Earth), &
+                     max(0.0, depth-real(GV%ke)*ref%min_depth))
+      maximum_error = max(maximum_error, abs(actual(i,j)-expected))
+    enddo ; enddo
+  enddo
+  call max_across_PEs(maximum_error)
+  if (maximum_error > max(1.0e-7*US%m_to_Z, 4.0*ref%z_tolerance)) &
+    call MOM_error(FATAL, 'Native compensation constant-density pressure benchmark failed')
+  write(message,'(a,es23.15)') 'SLC_NATIVE_TESTS PASS cases=7 maximum_depth_error_m=', maximum_error*US%Z_to_m
+  call MOM_mesg(message)
+  deallocate(test_ref%t0, test_ref%tt, test_ref%tb, test_ref%s0, test_ref%st, test_ref%sb)
+end subroutine pressure_displacement_self_test
 
 end module MOM_state_initialization

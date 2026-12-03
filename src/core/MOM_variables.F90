@@ -105,6 +105,8 @@ type, public :: thermo_var_ptrs
                          !< The energy needed to heat the ocean column to the
                          !! freezing point since calculate_surface_state was
                          !! last called [Q Z R ~> J m-2].
+  real, dimension(:,:), pointer :: shelf_frazil_mask => NULL() !< Eligible floating shelf [nondim].
+  real, dimension(:,:), pointer :: shelf_frazil_post_margin => NULL() !< Native adjustment margin [C].
   logical :: frazil_was_reset !< If true, frazil has not accumulated since it was last reset.
   real, dimension(:,:), pointer :: salt_deficit => NULL()
                          !<   The salt needed to maintain the ocean column

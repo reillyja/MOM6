@@ -31,6 +31,7 @@ use MOM_ocean_model_nuopc,    only: ocean_model_init, update_ocean_model, ocean_
 use MOM_ocean_model_nuopc,    only: get_ocean_grid, get_eps_omesh, query_ocean_state
 use MOM_cap_time,             only: AlarmInit
 use MOM_cap_methods,          only: mom_import, mom_export, mom_set_geomtype, mod2med_areacor
+use MOM_cap_methods,          only: mom_set_coupling_status_interval
 use MOM_cap_methods,          only: med2mod_areacor, state_diagnose
 use MOM_cap_methods,          only: ChkErr
 use MOM_ensemble_manager,     only: ensemble_manager_init
@@ -151,6 +152,7 @@ integer              :: fldsFrOcn_num = 0
 type (fld_list_type) :: fldsFrOcn(fldsMax)
 
 integer              :: dbug = 0
+integer              :: coupling_status_diagnostics_interval = 0
 integer              :: import_slice = 1
 integer              :: export_slice = 1
 character(len=256)   :: tmpstr
@@ -161,8 +163,29 @@ character(len=32)    :: runtype  !< run type
 logical              :: profile_memory = .true.
 logical              :: grid_attach_area = .false.
 logical              :: use_coldstart = .true.
+logical              :: apply_startup_lag = .true.
 logical              :: use_mommesh = .true.
 logical              :: set_missing_stks_to_zero = .false.
+logical              :: zero_missing_imports = .false.
+logical              :: glc2ocn_geometry_coupling = .false.
+logical              :: allow_coupling_mesh_mask_superset = .false.
+logical              :: cartesian_coupling_area = .false. !< Physical mesh areas [m2], opt-in.
+logical              :: cell_area_normalized_basal_flux = .false.
+logical              :: glc_allow_restart_load_transition = .false.
+logical              :: glc_continuous_floating_load = .false.
+character(len=32)    :: glc_load_contract = "legacy" !< Explicit load contract; preserves defaults.
+! Scale MOM6's native horizontal coordinates when checking a separately scaled
+! ESMF coupling mesh.  This is 1 by default for existing configurations.  An
+! idealized Cartesian grid represented to ESMF as spherical degrees must use a
+! scale small enough that distinct x coordinates do not alias modulo 360.
+real(8)              :: mesh_coordinate_scale = 1.0_8
+real(8)              :: glc_fraction_threshold = 0.5_8
+! Zero preserves the Phase 1 "any coverage" full-cell load classification.
+! Positive values opt into a categorical moving-front occupancy threshold.
+real(8)              :: glc_load_fraction_threshold = 0.0_8
+real(8)              :: glc_fraction_tolerance = 1.0e-6_8
+real(8)              :: glc_cavity_min_depth_m = 1.0_8
+real(8)              :: glc_startup_load_tolerance_kg_m2 = 1.0_8
 logical              :: restart_eor = .false.
 logical              :: use_cdeps_inline = .false.
 character(len=128)   :: scalar_field_name = ''
@@ -340,6 +363,12 @@ subroutine InitializeP0(gcomp, importState, exportState, clock, rc)
   write(logmsg,'(i6)') dbug
   call ESMF_LogWrite('MOM_cap:dbug = '//trim(logmsg), ESMF_LOGMSG_INFO)
 
+  coupling_status_diagnostics_interval = 0
+  call read_nonnegative_integer_attribute(gcomp, 'coupling_status_diagnostics_interval', &
+       coupling_status_diagnostics_interval, rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  call mom_set_coupling_status_interval(coupling_status_diagnostics_interval)
+
   scalar_field_name = ""
   call NUOPC_CompAttributeGet(gcomp, name="ScalarFieldName", value=value, &
        isPresent=isPresent, isSet=isSet, rc=rc)
@@ -404,6 +433,101 @@ subroutine InitializeP0(gcomp, importState, exportState, clock, rc)
   if (isPresent .and. isSet) use_coldstart=(trim(value)=="true")
   write(logmsg,*) use_coldstart
   call ESMF_LogWrite('MOM_cap:use_coldstart = '//trim(logmsg), ESMF_LOGMSG_INFO)
+
+  apply_startup_lag = .true.
+  call NUOPC_CompAttributeGet(gcomp, name="apply_startup_lag", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  if (isPresent .and. isSet) apply_startup_lag=(trim(value)=="true")
+  write(logmsg,*) apply_startup_lag
+  call ESMF_LogWrite('MOM_cap:apply_startup_lag = '//trim(logmsg), ESMF_LOGMSG_INFO)
+
+  zero_missing_imports = .false.
+  call NUOPC_CompAttributeGet(gcomp, name="zero_missing_imports", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  if (isPresent .and. isSet) zero_missing_imports=(trim(value)=="true")
+  write(logmsg,*) zero_missing_imports
+  call ESMF_LogWrite('MOM_cap:zero_missing_imports = '//trim(logmsg), ESMF_LOGMSG_INFO)
+
+  glc2ocn_geometry_coupling = .false.
+  call NUOPC_CompAttributeGet(gcomp, name="glc2ocn_geometry_coupling", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  if (isPresent .and. isSet) glc2ocn_geometry_coupling=(trim(value)=="true")
+  write(logmsg,*) glc2ocn_geometry_coupling
+  call ESMF_LogWrite('MOM_cap:glc2ocn_geometry_coupling = '//trim(logmsg), ESMF_LOGMSG_INFO)
+
+  allow_coupling_mesh_mask_superset = .false.
+  call NUOPC_CompAttributeGet(gcomp, name="allow_coupling_mesh_mask_superset", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  if (isPresent .and. isSet) allow_coupling_mesh_mask_superset=(trim(value)=="true")
+  write(logmsg,*) allow_coupling_mesh_mask_superset
+  call ESMF_LogWrite('MOM_cap:allow_coupling_mesh_mask_superset = '//trim(logmsg), ESMF_LOGMSG_INFO)
+
+  cell_area_normalized_basal_flux = .false.
+  call NUOPC_CompAttributeGet(gcomp, name="M20CellAreaNormalizedBasalFlux", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  if (isPresent .and. isSet) cell_area_normalized_basal_flux=(trim(value)=="true")
+  write(logmsg,*) cell_area_normalized_basal_flux
+  call ESMF_LogWrite('MOM_cap:M20CellAreaNormalizedBasalFlux = '//trim(logmsg), ESMF_LOGMSG_INFO)
+
+  mesh_coordinate_scale = 1.0_8
+  call NUOPC_CompAttributeGet(gcomp, name="M20CartesianCouplingMesh", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (rc /= ESMF_SUCCESS) return
+  if (isPresent .and. isSet) cartesian_coupling_area = attribute_is_true(value)
+
+  call read_real_attribute(gcomp, 'mesh_coordinate_scale', mesh_coordinate_scale, rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  if (.not. (mesh_coordinate_scale > 0.0_8)) then
+    call ESMF_LogSetError(ESMF_RC_ARG_BAD, &
+         msg=subname//': mesh_coordinate_scale must be positive', &
+         line=__LINE__, file=__FILE__, rcToReturn=rc)
+    return
+  endif
+
+  call read_real_attribute(gcomp, 'glc_fraction_threshold', glc_fraction_threshold, rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  call read_real_attribute(gcomp, 'glc_load_fraction_threshold', glc_load_fraction_threshold, rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  glc_continuous_floating_load = .false.
+  call NUOPC_CompAttributeGet(gcomp, name="glc_continuous_floating_load", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  if (isPresent .and. isSet) glc_continuous_floating_load=(trim(value)=="true")
+  write(logmsg,*) glc_continuous_floating_load
+  call ESMF_LogWrite('MOM_cap:glc_continuous_floating_load = '//trim(logmsg), ESMF_LOGMSG_INFO)
+  call NUOPC_CompAttributeGet(gcomp, name="glc_load_contract", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (rc /= ESMF_SUCCESS) return
+  if (isPresent .and. isSet) glc_load_contract = trim(value)
+  select case (trim(glc_load_contract))
+  case ("legacy")
+  case ("floating_only", "all_ice")
+    glc_continuous_floating_load = .true.
+  case default
+    call ESMF_LogWrite("MOM_cap: invalid glc_load_contract", ESMF_LOGMSG_ERROR)
+    rc = ESMF_FAILURE
+    return
+  end select
+  call read_real_attribute(gcomp, 'glc_fraction_tolerance', glc_fraction_tolerance, rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  call read_real_attribute(gcomp, 'glc_cavity_min_depth_m', glc_cavity_min_depth_m, rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  call read_real_attribute(gcomp, 'glc_startup_load_tolerance_kg_m2', &
+                           glc_startup_load_tolerance_kg_m2, rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+
+  glc_allow_restart_load_transition = .false.
+  call NUOPC_CompAttributeGet(gcomp, name="glc_allow_restart_load_transition", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  if (isPresent .and. isSet) glc_allow_restart_load_transition=(trim(value)=="true")
+  write(logmsg,*) glc_allow_restart_load_transition
+  call ESMF_LogWrite('MOM_cap:glc_allow_restart_load_transition = '//trim(logmsg), ESMF_LOGMSG_INFO)
 
   set_missing_stks_to_zero = .false.
   call NUOPC_CompAttributeGet(gcomp, name="set_missing_stks_to_zero", value=value, &
@@ -528,6 +652,11 @@ subroutine InitializeAdvertise(gcomp, importState, exportState, clock, rc)
   if (write_runtimelog) timeiads = MPI_Wtime()
 
   call ESMF_LogWrite(subname//' enter', ESMF_LOGMSG_INFO)
+
+  ! CMEPS installs component attributes after phase zero.  Refresh the
+  ! coupling controls here, before the import field list is constructed.
+  call refresh_coupling_attributes(gcomp, rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   allocate(Ice_ocean_boundary)
   !allocate(ocean_state) ! ocean_model_init allocate this pointer
@@ -944,6 +1073,16 @@ subroutine InitializeAdvertise(gcomp, importState, exportState, clock, rc)
     call fld_list_add(fldsToOcn_num, fldsToOcn, "Forr_rofl_glc"  , "will provide") !-> liquid glc runoff
     call fld_list_add(fldsToOcn_num, fldsToOcn, "Forr_rofi_glc"  , "will provide") !-> frozen glc runoff
   endif
+  if (glc2ocn_geometry_coupling) then
+    call fld_list_add(fldsToOcn_num, fldsToOcn, "IceSheetThickness"        , "will provide")
+    call fld_list_add(fldsToOcn_num, fldsToOcn, "IceSheetBaseElevation"    , "will provide")
+    call fld_list_add(fldsToOcn_num, fldsToOcn, "IceSheetFloatingFraction" , "will provide")
+    call fld_list_add(fldsToOcn_num, fldsToOcn, "IceSheetMeltRuleEligibility", "will provide")
+    call fld_list_add(fldsToOcn_num, fldsToOcn, "IceSheetFloatingLoadThickness", "will provide")
+    call fld_list_add(fldsToOcn_num, fldsToOcn, "IceSheetTotalLoadThickness", "will provide")
+    call fld_list_add(fldsToOcn_num, fldsToOcn, "IceSheetBedElevation"     , "will provide")
+    call fld_list_add(fldsToOcn_num, fldsToOcn, "IceSheetGroundedFraction" , "will provide")
+  endif
   call fld_list_add(fldsToOcn_num, fldsToOcn, "Si_ifrac"       , "will provide") !-> ice fraction
   call fld_list_add(fldsToOcn_num, fldsToOcn, "So_duu10n"      , "will provide") !-> wind^2 at 10m
   call fld_list_add(fldsToOcn_num, fldsToOcn, "Fioi_meltw"     , "will provide")
@@ -1017,6 +1156,11 @@ subroutine InitializeAdvertise(gcomp, importState, exportState, clock, rc)
   call fld_list_add(fldsFrOcn_num, fldsFrOcn, "So_dhdx"    , "will provide")
   call fld_list_add(fldsFrOcn_num, fldsFrOcn, "So_dhdy"    , "will provide")
   call fld_list_add(fldsFrOcn_num, fldsFrOcn, "Fioo_q"     , "will provide")
+  call fld_list_add(fldsFrOcn_num, fldsFrOcn, "IceSheetBasalMeltRate", "will provide")
+  call fld_list_add(fldsFrOcn_num, fldsFrOcn, "IceSheetBasalMassFlux", "will provide")
+  call fld_list_add(fldsFrOcn_num, fldsFrOcn, "IceSheetBasalHeatFlux", "will provide")
+  call fld_list_add(fldsFrOcn_num, fldsFrOcn, "IceSheetBasalSaltFlux", "will provide")
+  call fld_list_add(fldsFrOcn_num, fldsFrOcn, "IceSheetInterfaceTemperature", "will provide")
   call fld_list_add(fldsFrOcn_num, fldsFrOcn, "So_bldepth" , "will provide")
   if (cesm_coupled .and. use_MARBL) then
     call fld_list_add(fldsFrOcn_num, fldsFrOcn, "Faoo_fco2_ocn", "will provide")
@@ -1124,6 +1268,7 @@ subroutine InitializeRealize(gcomp, importState, exportState, clock, rc)
   integer                                    :: ip, jp, pe_ix
   integer                                    :: num_elim_blocks ! number of blocks to be eliminated
   integer                                    :: num_elim_cells_global, num_elim_cells_local, num_elim_cells_remaining
+  integer                                    :: num_coupling_only_cells
   integer, allocatable                       :: cell_mask(:,:)
   real(8)                                    :: MPI_Wtime, timeirls
   !--------------------------------
@@ -1356,12 +1501,16 @@ subroutine InitializeRealize(gcomp, importState, exportState, clock, rc)
         ig = i + ocean_grid%isc - isc
         n = n+1
         mask(n) = ocean_grid%mask2dT(ig,jg)
-        lon(n)  = ocean_grid%geolonT(ig,jg)
-        lat(n)  = ocean_grid%geolatT(ig,jg)
+        ! The ESMF mesh may use a scaled representation of an idealized
+        ! Cartesian MOM6 grid.  The scale affects coupling geometry only; MOM6
+        ! dynamics and the native grid remain unchanged.
+        lon(n)  = ocean_grid%geolonT(ig,jg) * mesh_coordinate_scale
+        lat(n)  = ocean_grid%geolatT(ig,jg) * mesh_coordinate_scale
       enddo
     enddo
 
     eps_omesh = get_eps_omesh(ocean_state)
+    num_coupling_only_cells = 0
     do n = 1,lsize
       diff_lon = abs(mod(lonMesh(n) - lon(n),360.0))
       if (diff_lon > eps_omesh) then
@@ -1380,12 +1529,26 @@ subroutine InitializeRealize(gcomp, importState, exportState, clock, rc)
         call MOM_error(FATAL, err_msg)
       endif
       if (abs(maskMesh(n) - mask(n)) > 0) then
-        frmt = "('ERROR: ESMF mesh and MOM6 domain masks are inconsistent! - "//&
-               "MOM n, maskMesh(n), mask(n) = ',3(i8,2x))"
-        write(err_msg, frmt)n,maskMesh(n),mask(n)
-        call MOM_error(WARNING, err_msg)
+        if (allow_coupling_mesh_mask_superset .and. (maskMesh(n) /= 0) .and. (mask(n) == 0)) then
+          ! Geometry and validation fields may need to be routed over the full
+          ! prepared grid even where MOM6 physics is statically masked.  The
+          ! reverse mismatch is never accepted because it would hide an active
+          ! MOM6 cell from coupling.
+          num_coupling_only_cells = num_coupling_only_cells + 1
+        else
+          frmt = "('ERROR: ESMF mesh and MOM6 domain masks are inconsistent! - "//&
+                 "MOM n, maskMesh(n), mask(n) = ',3(i8,2x))"
+          write(err_msg, frmt)n,maskMesh(n),mask(n)
+          call MOM_error(WARNING, err_msg)
+        endif
       endif
     enddo
+    call sum_across_PEs(num_coupling_only_cells)
+    if (allow_coupling_mesh_mask_superset .and. (localPet == 0)) then
+      write(tmpstr,'(a,i0)') 'MOM_cap: coupling mesh includes additional statically masked MOM6 cells: ', &
+           num_coupling_only_cells
+      call ESMF_LogWrite(trim(tmpstr), ESMF_LOGMSG_INFO)
+    endif
 
     ! realize the import and export fields using the mesh
     call MOM_RealizeFields(importState, fldsToOcn_num, fldsToOcn, "Ocn import", &
@@ -1426,7 +1589,12 @@ subroutine InitializeRealize(gcomp, importState, exportState, clock, rc)
         k = k + 1 ! Increment position within gindex
         if (mask(k) /= 0) then
           mesh_areas(k) = dataPtr_mesh_areas(k)
-          model_areas(k) = ocean_grid%AreaT(i,j) / ocean_grid%Rad_Earth_L**2
+          if (cartesian_coupling_area) then
+            ! Cartesian ESMF areas are m2; do not divide by the Earth radius squared.
+            model_areas(k) = ocean_grid%AreaT(i,j)
+          else
+            model_areas(k) = ocean_grid%AreaT(i,j) / ocean_grid%Rad_Earth_L**2
+          endif
           mod2med_areacor(k) = model_areas(k) / mesh_areas(k)
           med2mod_areacor(k) = mesh_areas(k) / model_areas(k)
         endif
@@ -1776,7 +1944,8 @@ subroutine DataInitialize(gcomp, rc)
   ocean_state        => ocean_internalstate%ptr%ocean_state_type_ptr
   call get_ocean_grid(ocean_state, ocean_grid)
 
-  call mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock, rc=rc)
+  call mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock, &
+       cell_area_normalized_basal_flux, rc=rc)
   if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
   call ESMF_StateGet(exportState, itemCount=fieldCount, rc=rc)
@@ -1927,7 +2096,7 @@ subroutine ModelAdvance(gcomp, rc)
   ! Apply ocean lag for startup runs:
   !---------------
 
-  if (cesm_coupled .or. (.not.use_coldstart)) then
+  if (apply_startup_lag .and. (cesm_coupled .or. (.not.use_coldstart))) then
     if (trim(runtype) == "initial") then
 
       ! Do not call MOM6 timestepping routine if the first cpl tstep of a startup run
@@ -2000,8 +2169,13 @@ subroutine ModelAdvance(gcomp, rc)
 #ifdef _USE_GENERIC_TRACER
     atm_fields => ocean_internalstate%ptr%coupler_2d_bc_type_ptr
 
-    call mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,  &
-                    set_missing_stks_to_zero, atm_fields=atm_fields, rc=rc)
+    call mom_import(ocean_public, ocean_state, ocean_grid, importState, ice_ocean_boundary, &
+                    set_missing_stks_to_zero, zero_missing_imports, glc2ocn_geometry_coupling, &
+                    glc_fraction_threshold, glc_load_fraction_threshold, glc_continuous_floating_load, &
+                    glc_fraction_tolerance, &
+                    glc_cavity_min_depth_m, &
+                    glc_startup_load_tolerance_kg_m2, glc_allow_restart_load_transition, glc_load_contract, &
+                    atm_fields=atm_fields, rc=rc, cartesian_geometry=cartesian_coupling_area)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
     ! Potentially override atm_fields from data_table.
@@ -2028,8 +2202,13 @@ subroutine ModelAdvance(gcomp, rc)
     call coupler_type_send_data(atm_fields, Time_import)
     call coupler_type_send_data(ice_ocean_boundary%fluxes, Time_import)
 #else
-    call mom_import(ocean_public, ocean_grid, importState, ice_ocean_boundary,  &
-                    set_missing_stks_to_zero, rc=rc)
+    call mom_import(ocean_public, ocean_state, ocean_grid, importState, ice_ocean_boundary, &
+                    set_missing_stks_to_zero, zero_missing_imports, glc2ocn_geometry_coupling, &
+                    glc_fraction_threshold, glc_load_fraction_threshold, glc_continuous_floating_load, &
+                    glc_fraction_tolerance, &
+                    glc_cavity_min_depth_m, &
+                    glc_startup_load_tolerance_kg_m2, glc_allow_restart_load_transition, glc_load_contract, &
+                    rc=rc, cartesian_geometry=cartesian_coupling_area)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
 #endif
 
@@ -2051,7 +2230,8 @@ subroutine ModelAdvance(gcomp, rc)
     ! Export Data
     !---------------
 
-    call mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock, rc=rc)
+    call mom_export(ocean_public, ocean_grid, ocean_state, exportState, clock, &
+         cell_area_normalized_basal_flux, rc=rc)
     if (ChkErr(rc,__LINE__,u_FILE_u)) return
 
     if (dbug > 0) then
@@ -2100,6 +2280,9 @@ subroutine ModelAdvance(gcomp, rc)
 #endif
 
     if (write_restart .or. write_restart_eor) then
+      call NUOPC_CompAttributeGet(gcomp, name="additional_restart_dir", value=additional_restart_dir, rc=rc)
+      if (ChkErr(rc,__LINE__,u_FILE_u)) return
+
       ! determine restart filename
       call ESMF_ClockGetNextTime(clock, MyTime, rc=rc)
       if (ChkErr(rc,__LINE__,u_FILE_u)) return
@@ -2123,7 +2306,8 @@ subroutine ModelAdvance(gcomp, rc)
              trim(casename), timestamp
         call ESMF_LogWrite("MOM_cap: Writing restart :  "//trim(restartname), ESMF_LOGMSG_INFO)
         ! write restart file(s)
-        call ocean_model_restart(ocean_state, restartname=restartname, num_rest_files=num_rest_files)
+        call ocean_model_restart(ocean_state, restartname=restartname, num_rest_files=num_rest_files, &
+                                 additional_restart_directory=additional_restart_dir)
         if (localPet == 0) then
            ! Write name of restart file in the rpointer file - this is currently hard-coded for the ocean
           open(newunit=writeunit, file=rpointer_filename, form='formatted', status='unknown', iostat=iostat)
@@ -2160,7 +2344,8 @@ subroutine ModelAdvance(gcomp, rc)
 
         ! write restart file(s)
         call ocean_model_restart(ocean_state, restartname=restartname, &
-                                stoch_restartname=stoch_restartname, num_rest_files=num_rest_files)
+                                stoch_restartname=stoch_restartname, num_rest_files=num_rest_files, &
+                                additional_restart_directory=additional_restart_dir)
 
         call outputlog_restart(clock, num_rest_files, rc=rc)
         if (ChkErr(rc,__LINE__,u_FILE_u)) return
@@ -2168,9 +2353,6 @@ subroutine ModelAdvance(gcomp, rc)
 
 #ifdef _USE_GENERIC_TRACER
       ! Write fields for extra tracer fluxes to their internally defined ocean restart file
-      call NUOPC_CompAttributeGet(gcomp, name="additional_restart_dir", value=additional_restart_dir, rc=rc)
-      if (ChkErr(rc,__LINE__,u_FILE_u)) return
-
       call gas_fields_restart(ocean_public%fields, ocean_public%domain, additional_restart_dir)
 #endif
 
@@ -2672,7 +2854,173 @@ end subroutine MOM_RealizeFields
 
 !===============================================================================
 
-!> Set up list of field information
+subroutine refresh_coupling_attributes(gcomp, rc)
+  type(ESMF_GridComp), intent(in) :: gcomp
+  integer, intent(out) :: rc
+
+  character(len=64) :: value
+  logical :: isPresent, isSet
+
+  rc = ESMF_SUCCESS
+  call NUOPC_CompAttributeGet(gcomp, name="apply_startup_lag", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (rc /= ESMF_SUCCESS) return
+  if (isPresent .and. isSet) apply_startup_lag = attribute_is_true(value)
+
+  call NUOPC_CompAttributeGet(gcomp, name="zero_missing_imports", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (rc /= ESMF_SUCCESS) return
+  if (isPresent .and. isSet) zero_missing_imports = attribute_is_true(value)
+
+  call NUOPC_CompAttributeGet(gcomp, name="glc2ocn_geometry_coupling", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (rc /= ESMF_SUCCESS) return
+  if (isPresent .and. isSet) glc2ocn_geometry_coupling = attribute_is_true(value)
+
+  call NUOPC_CompAttributeGet(gcomp, name="allow_coupling_mesh_mask_superset", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (rc /= ESMF_SUCCESS) return
+  if (isPresent .and. isSet) allow_coupling_mesh_mask_superset = attribute_is_true(value)
+
+  call NUOPC_CompAttributeGet(gcomp, name="M20CellAreaNormalizedBasalFlux", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (rc /= ESMF_SUCCESS) return
+  if (isPresent .and. isSet) cell_area_normalized_basal_flux = attribute_is_true(value)
+
+  call NUOPC_CompAttributeGet(gcomp, name="M20CartesianCouplingMesh", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (rc /= ESMF_SUCCESS) return
+  if (isPresent .and. isSet) cartesian_coupling_area = attribute_is_true(value)
+
+  call read_real_attribute(gcomp, 'mesh_coordinate_scale', mesh_coordinate_scale, rc)
+  if (rc /= ESMF_SUCCESS) return
+  if (.not. (mesh_coordinate_scale > 0.0_8)) then
+    call ESMF_LogSetError(ESMF_RC_ARG_BAD, &
+         msg='MOM_cap: mesh_coordinate_scale must be positive', &
+         line=__LINE__, file=__FILE__, rcToReturn=rc)
+    return
+  endif
+
+  call read_real_attribute(gcomp, 'glc_fraction_threshold', glc_fraction_threshold, rc)
+  if (rc /= ESMF_SUCCESS) return
+  call read_real_attribute(gcomp, 'glc_load_fraction_threshold', glc_load_fraction_threshold, rc)
+  if (rc /= ESMF_SUCCESS) return
+  call NUOPC_CompAttributeGet(gcomp, name="glc_continuous_floating_load", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (rc /= ESMF_SUCCESS) return
+  if (isPresent .and. isSet) glc_continuous_floating_load = attribute_is_true(value)
+  call NUOPC_CompAttributeGet(gcomp, name="glc_load_contract", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (rc /= ESMF_SUCCESS) return
+  if (isPresent .and. isSet) glc_load_contract = trim(value)
+  select case (trim(glc_load_contract))
+  case ("legacy")
+  case ("floating_only", "all_ice")
+    glc_continuous_floating_load = .true.
+  case default
+    call ESMF_LogWrite("MOM_cap: invalid glc_load_contract", ESMF_LOGMSG_ERROR)
+    rc = ESMF_FAILURE
+    return
+  end select
+  call read_real_attribute(gcomp, 'glc_fraction_tolerance', glc_fraction_tolerance, rc)
+  if (rc /= ESMF_SUCCESS) return
+  call read_real_attribute(gcomp, 'glc_cavity_min_depth_m', glc_cavity_min_depth_m, rc)
+  if (rc /= ESMF_SUCCESS) return
+  call read_real_attribute(gcomp, 'glc_startup_load_tolerance_kg_m2', &
+       glc_startup_load_tolerance_kg_m2, rc)
+  if (rc /= ESMF_SUCCESS) return
+
+  call NUOPC_CompAttributeGet(gcomp, name="glc_allow_restart_load_transition", value=value, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (rc /= ESMF_SUCCESS) return
+  if (isPresent .and. isSet) glc_allow_restart_load_transition = attribute_is_true(value)
+
+  call read_nonnegative_integer_attribute(gcomp, 'coupling_status_diagnostics_interval', &
+       coupling_status_diagnostics_interval, rc)
+  if (rc /= ESMF_SUCCESS) return
+  call mom_set_coupling_status_interval(coupling_status_diagnostics_interval)
+
+  write(value,'(l1)') glc2ocn_geometry_coupling
+  call ESMF_LogWrite('MOM_cap: late glc2ocn_geometry_coupling = '//trim(value), ESMF_LOGMSG_INFO)
+  write(value,'(l1)') cell_area_normalized_basal_flux
+  call ESMF_LogWrite('MOM_cap: late M20CellAreaNormalizedBasalFlux = '//trim(value), ESMF_LOGMSG_INFO)
+end subroutine refresh_coupling_attributes
+
+logical function attribute_is_true(value)
+  character(len=*), intent(in) :: value
+
+  character(len=len(value)) :: lowered
+  integer :: i
+
+  lowered = adjustl(value)
+  do i = 1, len_trim(lowered)
+    select case (lowered(i:i))
+    case ('A':'Z')
+      lowered(i:i) = achar(iachar(lowered(i:i)) + 32)
+    end select
+  end do
+  attribute_is_true = trim(lowered) == 'true' .or. trim(lowered) == '.true.' .or. &
+                      trim(lowered) == '1' .or. trim(lowered) == 'yes'
+end function attribute_is_true
+
+!===============================================================================
+
+!> Reads an optional non-negative integer NUOPC component attribute.
+subroutine read_nonnegative_integer_attribute(gcomp, attribute_name, attribute_value, rc)
+  type(ESMF_GridComp), intent(in) :: gcomp !< NUOPC grid component.
+  character(len=*), intent(in) :: attribute_name !< Component attribute name.
+  integer, intent(inout) :: attribute_value !< Attribute value and default.
+  integer, intent(inout) :: rc !< ESMF return code.
+
+  character(len=ESMF_MAXSTR) :: cvalue
+  character(len=ESMF_MAXSTR) :: logmsg
+  integer :: iostat
+  logical :: isPresent, isSet
+
+  call NUOPC_CompAttributeGet(gcomp, name=attribute_name, value=cvalue, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  if (isPresent .and. isSet) then
+    read(cvalue, *, iostat=iostat) attribute_value
+    if (iostat /= 0 .or. attribute_value < 0) then
+      call ESMF_LogSetError(ESMF_RC_ARG_BAD, &
+           msg='MOM_cap: '//trim(attribute_name)//' must be a non-negative integer: '//trim(cvalue), &
+           line=__LINE__, file=__FILE__, rcToReturn=rc)
+      return
+    endif
+  endif
+  write(logmsg,*) attribute_value
+  call ESMF_LogWrite('MOM_cap:'//trim(attribute_name)//' = '//trim(logmsg), ESMF_LOGMSG_INFO)
+end subroutine read_nonnegative_integer_attribute
+
+!> Reads an optional real-valued NUOPC component attribute, retaining the supplied default if absent.
+subroutine read_real_attribute(gcomp, attribute_name, attribute_value, rc)
+  type(ESMF_GridComp), intent(in) :: gcomp !< NUOPC grid component.
+  character(len=*), intent(in) :: attribute_name !< Component attribute name.
+  real(8), intent(inout) :: attribute_value !< Attribute value and default [A].
+  integer, intent(inout) :: rc !< ESMF return code.
+
+  character(len=ESMF_MAXSTR) :: cvalue
+  character(len=ESMF_MAXSTR) :: logmsg
+  integer :: iostat
+  logical :: isPresent, isSet
+
+  call NUOPC_CompAttributeGet(gcomp, name=attribute_name, value=cvalue, &
+       isPresent=isPresent, isSet=isSet, rc=rc)
+  if (ChkErr(rc,__LINE__,u_FILE_u)) return
+  if (isPresent .and. isSet) then
+    read(cvalue, *, iostat=iostat) attribute_value
+    if (iostat /= 0) then
+      call ESMF_LogSetError(ESMF_RC_ARG_BAD, &
+           msg='MOM_cap: '//trim(attribute_name)//' is not a real value: '//trim(cvalue), &
+           line=__LINE__, file=__FILE__, rcToReturn=rc)
+      return
+    endif
+  endif
+  write(logmsg,*) attribute_value
+  call ESMF_LogWrite('MOM_cap:'//trim(attribute_name)//' = '//trim(logmsg), ESMF_LOGMSG_INFO)
+end subroutine read_real_attribute
+
 subroutine fld_list_add(num, fldlist, stdname, transferOffer, shortname, ungridded_lbound, ungridded_ubound)
   integer,                    intent(inout) :: num
   type(fld_list_type),        intent(inout) :: fldlist(:)
@@ -3274,6 +3622,9 @@ end subroutine shr_log_setLogUnit
 !!    information is written when entering and leaving the [ModelAdvance]
 !!    (@ref MOM_cap_mod::modeladvance) subroutine and before and after the call to
 !!   `update_ocean_model()`.
+!! * `coupling_status_diagnostics_interval` - non-negative number of coupling
+!!    calls between informational import/export summaries. Zero disables
+!!    periodic summaries while retaining the first summary and all validation.
 !! * `restart_interval` - integer number of seconds indicating the interval at
 !!    which to call `ocean_model_restart()`; no restarts written if set to 0
 

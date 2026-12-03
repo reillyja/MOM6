@@ -47,6 +47,7 @@ use MOM_boundary_update,       only : update_OBC_data, update_OBC_CS
 use MOM_continuity,            only : continuity, continuity_CS
 use MOM_continuity,            only : continuity_init, continuity_stencil
 use MOM_CoriolisAdv,           only : CorAdCalc, CoriolisAdv_CS
+use MOM_shelf_front_audit, only: front_context, front_put, front_state, front_enabled
 use MOM_CoriolisAdv,           only : CoriolisAdv_init, CoriolisAdv_end, CoriolisAdv_stencil
 use MOM_CVMix_KPP,             only : KPP_get_BLD, KPP_CS
 use MOM_debugging,             only : check_redundant
@@ -564,6 +565,7 @@ subroutine step_MOM_dyn_split_RK2(u_inst, v_inst, h, tv, visc, Time_local, dt, f
     ! Calculate a predictor-step estimate of the Coriolis and momentum advection terms,
     ! if it was not already stored from the end of the previous time step.
     call cpu_clock_begin(id_clock_Cor)
+    call front_context('pred',dt,0.0)
     call CorAdCalc(u_av, v_av, h_av, uh, vh, CS%CAu_pred, CS%CAv_pred, CS%OBC, CS%AD_pred, &
                    G, GV, US, CS%CoriolisAdv, pbv, Waves=Waves)
     call cpu_clock_end(id_clock_Cor)
@@ -691,6 +693,18 @@ subroutine step_MOM_dyn_split_RK2(u_inst, v_inst, h, tv, visc, Time_local, dt, f
   if (showCallTree) call callTree_leave("btstep()")
   call cpu_clock_end(id_clock_btstep)
 
+  call front_context('pred',dt*CS%be,0.0)
+  call front_put('pred_CA_u',CS%CAu_pred,G,'m s-2')
+  call front_put('pred_CA_v',CS%CAv_pred,G,'m s-2')
+  call front_put('pred_PF_u',CS%PFu,G,'m s-2')
+  call front_put('pred_PF_v',CS%PFv,G,'m s-2')
+  call front_put('pred_diff_u',CS%diffu,G,'m s-2')
+  call front_put('pred_diff_v',CS%diffv,G,'m s-2')
+  call front_put('pred_BT_u',CS%u_accel_bt,G,'m s-2')
+  call front_put('pred_BT_v',CS%v_accel_bt,G,'m s-2')
+  call front_put('pred_forcing_u',u_bc_accel,G,'m s-2')
+  call front_put('pred_forcing_v',v_bc_accel,G,'m s-2')
+
 ! up = u + dt_pred*( u_bc_accel + u_accel_bt )
   dt_pred = dt * CS%be
   call cpu_clock_begin(id_clock_mom_update)
@@ -706,6 +720,8 @@ subroutine step_MOM_dyn_split_RK2(u_inst, v_inst, h, tv, visc, Time_local, dt, f
                       (u_bc_accel(I,j,k) + CS%u_accel_bt(I,j,k)))
     enddo ; enddo
   enddo
+  call front_context('pred_state',dt_pred,CS%be)
+  call front_state('pred',G,GV,US,h,up,vp)
   call cpu_clock_end(id_clock_mom_update)
 
   if (CS%debug) then
@@ -902,6 +918,7 @@ subroutine step_MOM_dyn_split_RK2(u_inst, v_inst, h, tv, visc, Time_local, dt, f
 
 ! CAu = -(f+zeta_av)/h_av vh + d/dx KE_av
   call cpu_clock_begin(id_clock_Cor)
+  call front_context('corr',dt,1.0)
   call CorAdCalc(u_av, v_av, h_av, uh, vh, CS%CAu, CS%CAv, CS%OBC, CS%ADp, &
                  G, GV, US, CS%CoriolisAdv, pbv, Waves=Waves)
   call cpu_clock_end(id_clock_Cor)
@@ -962,6 +979,18 @@ subroutine step_MOM_dyn_split_RK2(u_inst, v_inst, h, tv, visc, Time_local, dt, f
     call check_redundant("u_accel_bt ", CS%u_accel_bt, CS%v_accel_bt, G, unscale=US%L_T2_to_m_s2)
   endif
 
+  call front_context('corr',dt,1.0)
+  call front_put('corr_CA_u',CS%CAu,G,'m s-2')
+  call front_put('corr_CA_v',CS%CAv,G,'m s-2')
+  call front_put('corr_PF_u',CS%PFu,G,'m s-2')
+  call front_put('corr_PF_v',CS%PFv,G,'m s-2')
+  call front_put('corr_diff_u',CS%diffu,G,'m s-2')
+  call front_put('corr_diff_v',CS%diffv,G,'m s-2')
+  call front_put('corr_BT_u',CS%u_accel_bt,G,'m s-2')
+  call front_put('corr_BT_v',CS%v_accel_bt,G,'m s-2')
+  call front_put('corr_forcing_u',u_bc_accel,G,'m s-2')
+  call front_put('corr_forcing_v',v_bc_accel,G,'m s-2')
+
   ! u = u + dt*( u_bc_accel + u_accel_bt )
   call cpu_clock_begin(id_clock_mom_update)
   !$OMP parallel do default(shared)
@@ -989,6 +1018,8 @@ subroutine step_MOM_dyn_split_RK2(u_inst, v_inst, h, tv, visc, Time_local, dt, f
 
   endif
 
+  call front_put('corr_raw_u',u_inst,G,'m s-1')
+  call front_put('corr_raw_v',v_inst,G,'m s-1')
   ! u <- u + dt d/dz visc d/dz u
   ! u_av <- u_av + dt d/dz visc d/dz u_av
   call cpu_clock_begin(id_clock_vertvisc)
@@ -1102,6 +1133,7 @@ subroutine step_MOM_dyn_split_RK2(u_inst, v_inst, h, tv, visc, Time_local, dt, f
     call cpu_clock_begin(id_clock_Cor)
     call disable_averaging(CS%diag)  ! These calculations should not be used for diagnostics.
     ! CAu = -(f+zeta_av)/h_av vh + d/dx KE_av
+    call front_context('next',dt,1.0)
     call CorAdCalc(u_av, v_av, h_av, uh, vh, CS%CAu_pred, CS%CAv_pred, CS%OBC, CS%AD_pred, &
                    G, GV, US, CS%CoriolisAdv, pbv, Waves=Waves)
     CS%CAu_pred_stored = .true.
@@ -1215,6 +1247,10 @@ subroutine step_MOM_dyn_split_RK2(u_inst, v_inst, h, tv, visc, Time_local, dt, f
  !  call MOM_state_chksum("Corrector avg ", u_av, v_av, h_av, uh, vh, G, GV, US)
   endif
 
+  call front_context('dyn_exit',dt,1.0)
+  call front_state('dyn',G,GV,US,h,u_inst,v_inst,tv)
+  call front_put('transport_u',uh,G,'m3 s-1')
+  call front_put('transport_v',vh,G,'m3 s-1')
   if (showCallTree) call callTree_leave("step_MOM_dyn_split_RK2()")
 
 end subroutine step_MOM_dyn_split_RK2
@@ -1578,6 +1614,12 @@ subroutine initialize_dyn_split_RK2(u, v, h, tv, uh, vh, eta, Time, G, GV, US, p
   Accel_diag%v_accel_bt => CS%v_accel_bt
 
   allocate(CS%AD_pred)
+  if(front_enabled)then
+    call safe_alloc_ptr(CS%AD_pred%gradKEu,IsdB,IedB,jsd,jed,nz)
+    call safe_alloc_ptr(CS%AD_pred%gradKEv,isd,ied,JsdB,JedB,nz)
+    call safe_alloc_ptr(CS%AD_pred%rv_x_v,IsdB,IedB,jsd,jed,nz)
+    call safe_alloc_ptr(CS%AD_pred%rv_x_u,isd,ied,JsdB,JedB,nz)
+  endif
   CS%AD_pred%diffu => CS%diffu
   CS%AD_pred%diffv => CS%diffv
   CS%AD_pred%PFu   => CS%PFu

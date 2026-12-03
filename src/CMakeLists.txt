@@ -88,6 +88,7 @@ target_sources(mom6shared PRIVATE
   core/MOM_verticalGrid.F90
   core/MOM_forcing_type.F90
 
+  diagnostics/MOM_shelf_front_audit.F90
   diagnostics/MOM_debugging.F90
   diagnostics/MOM_diagnose_KdWork.F90
   diagnostics/MOM_diagnose_MLD.F90
